@@ -20,14 +20,14 @@ import {
   REVIEW_BODY_MAX,
   REVIEW_NAME_MAX,
   REVIEW_TITLE_MAX,
+  type PublicReview,
 } from "@/lib/reviews";
-import type { Review } from "@/types";
 
 interface Props {
   productId: string;
   /** Existing review to edit, if the signed-in user already reviewed the piece. */
-  existing?: Review | null;
-  onSaved: (review: Review) => void;
+  existing?: PublicReview | null;
+  onSaved: (review: PublicReview) => void;
   onCancel: () => void;
 }
 
@@ -40,6 +40,11 @@ const ERROR_COPY: Record<string, string> = {
   title_too_long: "Your title is a little too long.",
   name_too_long: "That name is a little too long.",
 };
+
+// /api/reviews answers 429 once one address posts too often (security audit
+// SEC-05). Keyed on the status rather than the body, so a 429 that doesn't
+// come from our own handler reads the same.
+const RATE_LIMITED_COPY = "Too many attempts — please wait a minute and try again.";
 
 export default function ReviewForm({
   productId,
@@ -84,11 +89,15 @@ export default function ReviewForm({
         }),
       });
       const data = (await res.json().catch(() => null)) as
-        | { review?: Review; error?: string }
+        | { review?: PublicReview; error?: string }
         | null;
 
       if (!res.ok) {
-        setError(ERROR_COPY[data?.error ?? ""] ?? "Could not submit your review. Please try again.");
+        setError(
+          res.status === 429
+            ? RATE_LIMITED_COPY
+            : (ERROR_COPY[data?.error ?? ""] ?? "Could not submit your review. Please try again."),
+        );
         setSaveState("idle");
         return;
       }

@@ -8,10 +8,16 @@
  *
  * Returns 400 with reason: not_found | inactive | expired | max_uses_reached
  * | min_order_not_met | email_mismatch | email_required.
+ *
+ * Returns 429 rate_limited once one address checks more than 30 codes a minute
+ * (security audit SEC-05 / SEC-19, RL_DISCOUNT). The checkout only calls this
+ * when the shopper presses Apply, so a real shopper is nowhere near that; a
+ * script guessing campaign codes is.
  */
 
 import { createServerSupabase } from "@/lib/supabase-server";
 import { resolveDiscount } from "@/lib/discounts";
+import { isRateLimited, rateLimitedResponse } from "@/lib/rate-limit";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -25,6 +31,11 @@ interface Body {
 }
 
 export async function POST(request: Request) {
+  // Per-IP limit on code guessing, before any other work. It fails open (no
+  // binding in local dev, no client IP, a binding error), so those cases
+  // behave exactly as they did before the limit existed.
+  if (await isRateLimited("RL_DISCOUNT", request)) return rateLimitedResponse();
+
   let body: Body;
   try {
     body = (await request.json()) as Body;

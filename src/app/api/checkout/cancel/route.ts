@@ -24,6 +24,7 @@
  */
 
 import { createServerSupabase } from "@/lib/supabase-server";
+import { releaseOrderDiscount } from "@/lib/discounts";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -48,17 +49,24 @@ export async function POST(request: Request) {
   const supabase = createServerSupabase();
   // Only ever pending -> cancelled. The guard makes this idempotent and means
   // a paid/failed/already-cancelled order is left exactly as it is.
-  const { error } = await supabase
+  const { data: cancelled, error } = await supabase
     .from("orders")
     .update({ status: "cancelled" })
     .eq("id", orderId)
-    .eq("status", "pending");
+    .eq("status", "pending")
+    .select("id");
 
   if (error) {
     console.error("Checkout cancel: order update failed", { orderId, error });
     // Still 200 — the browser can't do anything useful with the error and the
     // order is harmless left pending; the merchant can reconcile if needed.
     return Response.json({ ok: true }, { status: 200 });
+  }
+
+  // Only when THIS request moved the order: give its discount-code use back so
+  // an unpaid order can't hold a limited code (SEC-08). Best-effort, once.
+  if (cancelled && cancelled.length > 0) {
+    await releaseOrderDiscount(supabase, orderId);
   }
 
   return Response.json({ ok: true }, { status: 200 });

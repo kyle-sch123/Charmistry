@@ -8,7 +8,7 @@
  * error. A failing section never fails the page (see server/admin.ts).
  */
 
-import { isAuthorized } from "@/lib/admin-auth";
+import { adminUnauthorizedResponse, isAuthorized } from "@/lib/admin-auth";
 import { parseFilters, runOverview } from "@/lib/analytics/server/admin";
 import { createServerSupabase } from "@/lib/supabase-server";
 
@@ -19,7 +19,7 @@ const NO_STORE = { "Cache-Control": "no-store" };
 
 export async function GET(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401, headers: NO_STORE });
+    return adminUnauthorizedResponse(request);
   }
   const filters = parseFilters(new URL(request.url));
   if ("error" in filters) {

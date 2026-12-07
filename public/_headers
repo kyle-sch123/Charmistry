@@ -20,3 +20,18 @@
 
 /*.svg
   Cache-Control: public, max-age=2592000
+
+# Security headers (security audit SEC-04 / SEC-07) for every file served
+# straight from .open-next/assets. Worker-rendered pages and API responses get
+# the same set from headers() in next.config.ts, but these files never reach
+# Next. Keep the two copies identical (src/security-headers.test.ts compares
+# them). A request matching several rules gets all of their headers, so this
+# block must never set Cache-Control. The CSP is Report-Only: it logs, it
+# never blocks.
+/*
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: SAMEORIGIN
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Strict-Transport-Security: max-age=15552000
+  Content-Security-Policy-Report-Only: default-src 'self'; script-src 'self' 'unsafe-inline' https://*.googletagmanager.com https://connect.facebook.net https://*.klaviyo.com https://static.cloudflareinsights.com; style-src 'self' 'unsafe-inline' https://*.klaviyo.com https://fonts.googleapis.com; img-src 'self' data: blob: https://qkgakhluqruqoifknprg.supabase.co https://images.unsplash.com https://*.cdninstagram.com https://*.fbcdn.net https://behold.pictures https://*.google-analytics.com https://*.googletagmanager.com https://*.g.doubleclick.net https://*.google.com https://*.google.co.za https://www.facebook.com https://*.klaviyo.com https://d3k81ch9hvuctc.cloudfront.net; font-src 'self' https://fonts.gstatic.com https://*.klaviyo.com; connect-src 'self' https://qkgakhluqruqoifknprg.supabase.co https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com https://*.g.doubleclick.net https://*.google.com https://*.google.co.za https://www.facebook.com https://connect.facebook.net https://*.klaviyo.com https://cloudflareinsights.com; object-src 'none'; base-uri 'self'; form-action 'self' https://www.payfast.co.za https://sandbox.payfast.co.za; frame-ancestors 'self'

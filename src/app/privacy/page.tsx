@@ -171,6 +171,72 @@ const sections = [
       </>
     ),
   },
+  {
+    num: "08",
+    title: "Who Receives Your Information",
+    content: (
+      <>
+        <p>
+          We don&apos;t sell your information. These are the services that
+          help us run the shop, and what each one receives:
+        </p>
+        <ul>
+          <li>
+            Supabase, our database and sign-in service: your account, orders,
+            reviews, wishlist and newsletter sign-up, and the visit statistics
+            described above;
+          </li>
+          <li>
+            Cloudflare, which hosts the website: each request your browser
+            makes to the site, including your IP address, from which it tells
+            us your country and city;
+          </li>
+          <li>
+            Google, if you sign in with Google: your name and email address,
+            which Google confirms to us;
+          </li>
+          <li>
+            PayFast, our payment provider: your name, email address, phone
+            number if you give one, your order number and total, and the name
+            of what you ordered. You enter your card details on PayFast&apos;s
+            own page, so we never see them;
+          </li>
+          <li>
+            Resend, which delivers our emails: your email address, whether
+            you&apos;ve joined our newsletter, and the emails we send you, such
+            as your welcome code and order confirmations;
+          </li>
+          <li>
+            Klaviyo, for our marketing emails: the pieces you view and add to
+            your bag, your email address and name once you enter them at
+            checkout, and, when you pay, your phone number, delivery address
+            and what you ordered, then its tracking details once it ships. If
+            you review a piece while signed in, Klaviyo also receives your
+            review;
+          </li>
+          <li>
+            Google Analytics: the pages you view, what you search for, add to
+            your bag and buy, recorded against its own cookie in your browser;
+          </li>
+          <li>
+            Meta (Facebook and Instagram): the pages you view, what you search
+            for, add to your bag and buy, and, when you pay, the order value and
+            a scrambled (hashed) copy of your email address, phone number, name,
+            city, postal code and country, so Meta can measure its ads;
+          </li>
+          <li>
+            Instagram: when our home page shows our latest posts, your browser
+            loads those photos from Instagram or from the service that supplies
+            our feed; and
+          </li>
+          <li>
+            The Courier Guy, who delivers your order: your name, phone number
+            and delivery address.
+          </li>
+        </ul>
+      </>
+    ),
+  },
 ];
 
 const divider = 3; // sections before this index belong to Refunds, after to Privacy

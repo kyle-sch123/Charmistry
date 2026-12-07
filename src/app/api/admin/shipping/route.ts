@@ -15,7 +15,7 @@
  */
 
 import { createServerSupabase } from "@/lib/supabase-server";
-import { isAuthorized } from "@/lib/admin-auth";
+import { adminUnauthorizedResponse, isAuthorized } from "@/lib/admin-auth";
 import {
   SHIPPING_METHODS,
   isShippingMethodId,
@@ -55,7 +55,7 @@ async function readMethods(supabase: ServerSupabase) {
 
 export async function GET(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   const result = await readMethods(createServerSupabase());
@@ -72,7 +72,7 @@ interface PatchBody {
 
 export async function PATCH(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   let body: PatchBody;

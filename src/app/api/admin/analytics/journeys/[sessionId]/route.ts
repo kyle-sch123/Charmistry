@@ -8,7 +8,7 @@
  * malformed id. HTTP 200 `{ status: "setup_required" }` before migration 014.
  */
 
-import { isAuthorized } from "@/lib/admin-auth";
+import { adminUnauthorizedResponse, isAuthorized } from "@/lib/admin-auth";
 import { isUuid } from "@/lib/analytics/ids";
 import { callAnalyticsRpc } from "@/lib/analytics/rpc";
 import { isAnalyticsMissingError, logAnalyticsErrorOnce, setupRequiredResponse } from "@/lib/analytics/setup";
@@ -24,7 +24,7 @@ export async function GET(
   { params }: { params: Promise<{ sessionId: string }> },
 ) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401, headers: NO_STORE });
+    return adminUnauthorizedResponse(request);
   }
   const { sessionId } = await params;
   if (!isUuid(sessionId)) {

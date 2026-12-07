@@ -18,6 +18,7 @@ const PROBE_CAP_MS = 3000;
 const FETCH_TIMEOUT_MS = 2800;
 const CACHE_TTL_MS = 5 * 60_000;
 const KLAVIYO_REVISION = "2024-10-15";
+const KLAVIYO_API_HOST = "a.klaviyo.com";
 
 const cache = new Map<string, { at: number; value: IntegrationStatus }>();
 
@@ -78,6 +79,27 @@ function klaviyoHeaders(key: string): Record<string, string> {
   };
 }
 
+/**
+ * The next page of a Klaviyo list response, or null to stop paging. Every page
+ * request carries the private API key, so a `links.next` that isn't https on
+ * Klaviyo's own API host is never followed (security audit SEC-22): an
+ * unexpected link ends the probe's paging instead of handing the key to
+ * another server.
+ */
+export function klaviyoNextPageUrl(next: unknown): string | null {
+  if (typeof next !== "string" || next === "") return null;
+  let url: URL;
+  try {
+    url = new URL(next);
+  } catch {
+    return null;
+  }
+  // `host` carries any non-default port, so a:8443 doesn't pass either.
+  if (url.protocol !== "https:" || url.host !== KLAVIYO_API_HOST) return null;
+  if (url.username || url.password) return null;
+  return url.href;
+}
+
 /** SAST wall-clock bounds for Klaviyo's datetime filter (it applies `timezone`). */
 function klaviyoBounds(range: ResolvedRange): { from: string; to: string } {
   const next = new Date(Date.parse(`${range.toDate}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
@@ -89,7 +111,7 @@ export async function probeKlaviyo(range: ResolvedRange): Promise<IntegrationSta
   if (!key) return status("klaviyo", "not_configured");
   return capped("klaviyo", async () => {
     const headers = klaviyoHeaders(key);
-    let url: string | null = "https://a.klaviyo.com/api/metrics/";
+    let url: string | null = `https://${KLAVIYO_API_HOST}/api/metrics/`;
     let metricId: string | null = null;
     for (let page = 0; page < 2 && url && !metricId; page++) {
       const res: Response = await fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
@@ -100,7 +122,7 @@ export async function probeKlaviyo(range: ResolvedRange): Promise<IntegrationSta
         links?: { next?: string | null };
       };
       metricId = body.data?.find((m) => m.attributes?.name === "Placed Order")?.id ?? null;
-      url = body.links?.next ?? null;
+      url = klaviyoNextPageUrl(body.links?.next);
     }
     if (!metricId) return status("klaviyo", "connected", null, { emailRevenue: 0 });
     const { from, to } = klaviyoBounds(range);

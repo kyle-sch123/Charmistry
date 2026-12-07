@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveRange, type ResolvedRange } from "../range";
 import {
   clearIntegrationCache,
+  klaviyoNextPageUrl,
   parseResendTime,
   probeGa4,
   probeIntegrations,
@@ -81,6 +82,73 @@ describe("probeKlaviyo", () => {
   it("is not configured without a key", async () => {
     vi.stubEnv("KLAVIYO_API_KEY", "");
     expect((await probeKlaviyo(range)).state).toBe("not_configured");
+  });
+
+  it("still pages through Klaviyo's own next link to find Placed Order", async () => {
+    vi.stubEnv("KLAVIYO_API_KEY", "pk_test");
+    const page2 = "https://a.klaviyo.com/api/metrics/?page%5Bcursor%5D=bmV4dA";
+    const fetchMock = vi.fn<(url: string) => Promise<Response>>(async (url) => {
+      if (url.includes("metric-aggregates")) return json({ data: { attributes: { data: [] } } });
+      if (url === page2) {
+        return json({ data: [{ id: "m1", attributes: { name: "Placed Order" } }], links: { next: null } });
+      }
+      return json({ data: [{ id: "m0", attributes: { name: "Viewed Product" } }], links: { next: page2 } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    expect(await probeKlaviyo(range)).toMatchObject({ state: "connected" });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "https://a.klaviyo.com/api/metrics/",
+      page2,
+      "https://a.klaviyo.com/api/metric-aggregates/",
+    ]);
+  });
+
+  it("never sends the key to a next link off Klaviyo's API host (SEC-22)", async () => {
+    vi.stubEnv("KLAVIYO_API_KEY", "pk_test");
+    const fetchMock = vi.fn<(url: string) => Promise<Response>>(async () =>
+      json({
+        data: [{ id: "m0", attributes: { name: "Viewed Product" } }],
+        links: { next: "https://collector.example/api/metrics/?page=2" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Paging just stops, as if there were no more pages.
+    expect(await probeKlaviyo(range)).toMatchObject({ state: "connected", metrics: { emailRevenue: 0 } });
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["https://a.klaviyo.com/api/metrics/"]);
+  });
+});
+
+describe("klaviyoNextPageUrl (SEC-22)", () => {
+  it("accepts an https link on Klaviyo's API host", () => {
+    const next = "https://a.klaviyo.com/api/metrics/?page%5Bcursor%5D=bmV4dA";
+    expect(klaviyoNextPageUrl(next)).toBe(next);
+    expect(klaviyoNextPageUrl("https://A.KLAVIYO.COM:443/api/metrics/")).toBe(
+      "https://a.klaviyo.com/api/metrics/",
+    );
+  });
+
+  it.each([
+    ["plain http", "http://a.klaviyo.com/api/metrics/?page=2"],
+    ["another host", "https://collector.example/api/metrics/"],
+    ["a look-alike host", "https://a.klaviyo.com.collector.example/api/metrics/"],
+    ["another Klaviyo host", "https://www.klaviyo.com/api/metrics/"],
+    ["credentials in the link", "https://user:pass@a.klaviyo.com/api/metrics/"],
+    ["a userinfo disguise", "https://a.klaviyo.com@collector.example/api/metrics/"],
+    ["a non-default port", "https://a.klaviyo.com:8443/api/metrics/"],
+    ["a relative link", "/api/metrics/?page=2"],
+    ["a protocol-relative link", "//collector.example/api/metrics/"],
+    ["a javascript: link", "javascript:alert(1)"],
+    ["an empty string", ""],
+  ])("refuses %s", (_label, next) => {
+    expect(klaviyoNextPageUrl(next)).toBeNull();
+  });
+
+  it("refuses anything that isn't a string", () => {
+    for (const next of [null, undefined, 42, { href: "https://a.klaviyo.com/api/metrics/" }]) {
+      expect(klaviyoNextPageUrl(next)).toBeNull();
+    }
   });
 });
 

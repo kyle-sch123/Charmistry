@@ -7,7 +7,7 @@
  * Auth: `x-admin-key`.
  */
 
-import { isAuthorized } from "@/lib/admin-auth";
+import { adminUnauthorizedResponse, isAuthorized } from "@/lib/admin-auth";
 import type { IntegrationsResponse } from "@/lib/analytics/api";
 import { parseFilters } from "@/lib/analytics/server/admin";
 import { probeIntegrations } from "@/lib/analytics/server/integrations";
@@ -19,7 +19,7 @@ const NO_STORE = { "Cache-Control": "no-store" };
 
 export async function GET(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401, headers: NO_STORE });
+    return adminUnauthorizedResponse(request);
   }
   const url = new URL(request.url);
   const filters = parseFilters(url);

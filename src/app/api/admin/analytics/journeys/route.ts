@@ -9,7 +9,7 @@
  * migration 014.
  */
 
-import { isAuthorized } from "@/lib/admin-auth";
+import { adminUnauthorizedResponse, isAuthorized } from "@/lib/admin-auth";
 import { FUNNEL_STEPS, type FunnelStepKey } from "@/lib/analytics/events";
 import { callAnalyticsRpc, type JourneysArgs } from "@/lib/analytics/rpc";
 import { parseFilters } from "@/lib/analytics/server/admin";
@@ -25,7 +25,7 @@ const OUTCOMES = ["any", "paid", "bag", "browsed"] as const;
 
 export async function GET(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401, headers: NO_STORE });
+    return adminUnauthorizedResponse(request);
   }
   const url = new URL(request.url);
   const filters = parseFilters(url);

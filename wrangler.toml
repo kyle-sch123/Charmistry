@@ -12,3 +12,40 @@ binding = "ASSETS"
 # which hid the /api/payfast/notify invocations during debugging.
 [observability.logs]
 enabled = true
+
+# Per-client rate limits for the public write endpoints (security audit
+# SEC-05), read by src/lib/rate-limit.ts. Keys are the client IP (IPv6 by /64),
+# counted per Cloudflare location; `period` must be 10 or 60 seconds. Several
+# shoppers can share one mobile-carrier IP, so every limit sits well above what
+# one real customer does. The code fails open, so a missing binding (local dev)
+# never blocks anything. namespace_id is account-wide: keep these unique.
+[[ratelimits]]
+name = "RL_CHECKOUT"
+namespace_id = "827301"
+simple = { limit = 20, period = 60 }
+
+[[ratelimits]]
+name = "RL_SUBSCRIBE"
+namespace_id = "827302"
+simple = { limit = 5, period = 60 }
+
+[[ratelimits]]
+name = "RL_REVIEWS"
+namespace_id = "827303"
+simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "RL_DISCOUNT"
+namespace_id = "827304"
+simple = { limit = 30, period = 60 }
+
+[[ratelimits]]
+name = "RL_COLLECT"
+namespace_id = "827305"
+simple = { limit = 600, period = 60 }
+
+# Counts only FAILED admin sign-ins; a correct key is never limited.
+[[ratelimits]]
+name = "RL_ADMIN_AUTH"
+namespace_id = "827306"
+simple = { limit = 10, period = 60 }

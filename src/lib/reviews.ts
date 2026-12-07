@@ -3,7 +3,7 @@
  * UI. Kept free of Supabase/React imports so it is unit-testable in isolation
  * (see reviews.test.ts), mirroring the discounts.ts / discounts.test.ts split.
  *
- * Four responsibilities:
+ * Five responsibilities:
  * - formatAuthorName(): the public "First L." snapshot taken from a profile.
  * - resolveAuthorName(): the whole display-name rule — typed name wins, then
  *   the profile snapshot, then "Anonymous".
@@ -11,9 +11,61 @@
  *   products.rating / products.review_count cache the API writes.
  * - validateReviewInput(): normalises + bounds the submitted name/rating/
  *   title/body.
+ * - toPublicReview(): what a reader may see of a review — never the reviewer's
+ *   account id, only whether the review is the reader's own.
  */
 
 import type { RatingSummary, Review, StarRating } from "@/types";
+
+/**
+ * The reviews columns the storefront reads: every column except user_id
+ * (security audit SEC-17). A reviewer's account id is nobody else's business,
+ * and anon/authenticated are due to lose column access to it, at which point a
+ * `select *` on reviews would fail outright. So every read names its columns,
+ * and only service-role code that has to work out ownership adds user_id.
+ */
+export const PUBLIC_REVIEW_COLUMNS =
+  "id, product_id, rating, title, body, author_name, created_at, updated_at";
+
+/**
+ * A review as the storefront sees it. `is_own` stands in for the user_id the
+ * UI used to compare against the signed-in shopper: the server works it out
+ * from the verified session, so the id itself never leaves the server.
+ */
+export interface PublicReview extends Omit<Review, "user_id"> {
+  /**
+   * True only for the signed-in reader's own review. Always false for a guest
+   * review, and for any read that doesn't know who is reading.
+   */
+  is_own: boolean;
+}
+
+/**
+ * Project a reviews row onto what a reader may see. Built field by field, so a
+ * row that carries user_id (service-role reads include it to work out
+ * ownership) can't pass it through by accident.
+ *
+ * `viewerId` is the verified session user, or null when signed out or unknown.
+ * Null-guarded on both sides: a guest review (user_id null) belongs to nobody,
+ * and a signed-out reader owns nothing — a bare equality check would hand a
+ * visitor the controls on the first stranger who posted anonymously.
+ */
+export function toPublicReview(
+  row: Omit<Review, "user_id"> & { user_id?: string | null },
+  viewerId: string | null,
+): PublicReview {
+  return {
+    id: row.id,
+    product_id: row.product_id,
+    rating: row.rating,
+    title: row.title,
+    body: row.body,
+    author_name: row.author_name,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    is_own: Boolean(viewerId) && Boolean(row.user_id) && row.user_id === viewerId,
+  };
+}
 
 export const REVIEW_BODY_MAX = 2000;
 export const REVIEW_TITLE_MAX = 120;

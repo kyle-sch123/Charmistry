@@ -13,14 +13,39 @@
 import { createServerClient } from "@supabase/ssr";
 import { NextResponse, type NextRequest } from "next/server";
 import { sanitizeNextPath } from "./redirect";
+import { cfVisitorScheme } from "@/lib/request-scheme";
+
+/**
+ * Whether this request is known to have arrived over HTTPS (security audit
+ * SEC-04). The Worker sees the visitor's real scheme in the request URL; if
+ * x-forwarded-proto is present it has to agree. Any doubt gives false, which
+ * leaves the cookie options exactly as they were: a Secure cookie sent to an
+ * http:// visitor is dropped by the browser and would sign them straight back
+ * out, and plain-HTTP visitors must keep working until Cloudflare redirects
+ * all of them.
+ */
+function isHttpsRequest(request: NextRequest): boolean {
+  // Cloudflare's own record of the scheme, where present, can only veto.
+  if (cfVisitorScheme(request.headers.get("cf-visitor")) === "http") return false;
+  if (request.nextUrl.protocol !== "https:") return false;
+  const forwarded = request.headers.get("x-forwarded-proto");
+  return (
+    forwarded === null ||
+    forwarded.split(",")[0].trim().toLowerCase() === "https"
+  );
+}
 
 export async function updateSession(request: NextRequest) {
   let supabaseResponse = NextResponse.next({ request });
+  const secure = isHttpsRequest(request);
 
   const supabase = createServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
+      // Only `secure`: @supabase/ssr spreads this over its defaults (path,
+      // sameSite, maxAge), and a `name` would change the storage key.
+      ...(secure ? { cookieOptions: { secure: true } } : {}),
       cookies: {
         getAll() {
           return request.cookies.getAll();

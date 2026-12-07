@@ -17,10 +17,13 @@
  * for them. Delete is a two-step inline confirm (it can't be undone) and goes
  * to DELETE /api/reviews, which scopes the removal to the session user.
  *
- * Guest reviews have user_id null, and every comparison against the current
- * user has to rule that out first — signed out, currentUserId is null too, and
- * a bare equality check would hand a visitor Edit/Delete on the first stranger
- * who posted anonymously.
+ * Which review is the shopper's own comes from the server as `is_own`, never
+ * from comparing reviewer ids here: reviews no longer carry user_id to the
+ * browser at all (security audit SEC-17). The server-rendered list can't know
+ * who is reading, so once the auth check finds a signed-in shopper the list is
+ * re-read from GET /api/reviews, which marks their review from the verified
+ * session, and only then does the CTA enable. Signed-out visitors skip that
+ * request entirely; they own nothing, and a guest review is never is_own.
  */
 
 "use client";
@@ -28,15 +31,15 @@
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { getAuthBrowserClient } from "@/lib/auth/client";
-import { computeRatingSummary } from "@/lib/reviews";
-import type { Review, StarRating } from "@/types";
+import { computeRatingSummary, type PublicReview } from "@/lib/reviews";
+import type { StarRating } from "@/types";
 import { Stars, StarIcon } from "./Stars";
 import ReviewForm from "./ReviewForm";
 
 interface Props {
   productId: string;
   productSlug: string;
-  initialReviews: Review[];
+  initialReviews: PublicReview[];
 }
 
 const STAR_ROWS: StarRating[] = [5, 4, 3, 2, 1];
@@ -46,12 +49,27 @@ function initialsFor(name: string): string {
   return trimmed ? trimmed[0].toUpperCase() : "?";
 }
 
+/**
+ * The piece's reviews as the API sees them for this shopper (with is_own set
+ * from their session), or null on any failure so callers keep what they have.
+ */
+async function fetchPieceReviews(productId: string): Promise<PublicReview[] | null> {
+  try {
+    const res = await fetch(`/api/reviews?productId=${productId}`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { reviews?: PublicReview[] };
+    return data.reviews ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export default function ReviewSection({
   productId,
   productSlug,
   initialReviews,
 }: Props) {
-  const [reviews, setReviews] = useState<Review[]>(initialReviews);
+  const [reviews, setReviews] = useState<PublicReview[]>(initialReviews);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
   const [showForm, setShowForm] = useState(false);
@@ -63,13 +81,12 @@ export default function ReviewSection({
   const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const summary = useMemo(() => computeRatingSummary(reviews), [reviews]);
-  // Null-guarded on BOTH sides: a signed-out visitor (currentUserId null) must
-  // never match a guest review (user_id null) and inherit its controls.
+  // Only a signed-in shopper owns anything, and the server only ever marks
+  // their own review is_own (never a guest's), so a signed-out visitor can't
+  // inherit the controls on someone else's anonymous review.
   const ownReview = useMemo(
     () =>
-      currentUserId
-        ? (reviews.find((r) => r.user_id === currentUserId) ?? null)
-        : null,
+      currentUserId ? (reviews.find((r) => r.is_own) ?? null) : null,
     [reviews, currentUserId],
   );
 
@@ -77,8 +94,18 @@ export default function ReviewSection({
     let active = true;
     getAuthBrowserClient()
       .auth.getUser()
-      .then(({ data }) => {
-        if (active) setCurrentUserId(data.user?.id ?? null);
+      .then(async ({ data }) => {
+        const userId = data.user?.id ?? null;
+        // Signed in: pick up is_own before the CTA enables, so an existing
+        // review still opens in the form rather than becoming a second one.
+        // The list and the user land in the same render, so the CTA label
+        // never flickers. If the re-read fails the list stays as rendered;
+        // the server still holds them to one review per piece, so a submit
+        // edits rather than duplicates.
+        const fresh = userId ? await fetchPieceReviews(productId) : null;
+        if (!active) return;
+        if (fresh) setReviews(fresh);
+        setCurrentUserId(userId);
       })
       .catch(() => {})
       .finally(() => {
@@ -87,29 +114,23 @@ export default function ReviewSection({
     return () => {
       active = false;
     };
-  }, []);
+  }, [productId]);
 
   async function refresh() {
-    try {
-      const res = await fetch(`/api/reviews?productId=${productId}`);
-      if (!res.ok) return;
-      const data = (await res.json()) as { reviews?: Review[] };
-      if (data.reviews) setReviews(data.reviews);
-    } catch {
-      // Non-fatal: the optimistic list update already reflects the change.
-    }
+    // Non-fatal on failure: the optimistic list update already reflects the
+    // change.
+    const fresh = await fetchPieceReviews(productId);
+    if (fresh) setReviews(fresh);
   }
 
-  function handleSaved(saved: Review) {
+  function handleSaved(saved: PublicReview) {
     // Optimistically replace/insert, then reconcile with the server. The
     // same-author sweep only applies to a signed-in reviewer, who is held to
-    // one review per piece; matching on a null user_id would drop every OTHER
-    // guest's review from the list.
+    // one review per piece; a guest's saved review is never is_own, so it
+    // can't sweep away any OTHER guest's review from the list.
     setReviews((prev) => {
       const rest = prev.filter(
-        (r) =>
-          r.id !== saved.id &&
-          !(saved.user_id !== null && r.user_id === saved.user_id),
+        (r) => r.id !== saved.id && !(saved.is_own && r.is_own),
       );
       return [saved, ...rest];
     });

@@ -2,9 +2,12 @@ import crypto from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildPaymentRequest,
+  itnMerchantMismatch,
   parseItnBody,
   payfastSignature,
   verifyItnSignature,
+  verifyItnSignatureAllFields,
+  verifyItnSignatureFromRawBody,
 } from "@/lib/payfast";
 
 describe("payfastSignature", () => {
@@ -127,5 +130,92 @@ describe("verifyItnSignature", () => {
 
   it("rejects a forged signature", () => {
     expect(verifyItnSignature(fields, "0".repeat(32))).toBe(false);
+  });
+});
+
+describe("itnMerchantMismatch (SEC-03)", () => {
+  beforeEach(() => {
+    process.env.PAYFAST_MERCHANT_ID = "10000100";
+    process.env.PAYFAST_MERCHANT_KEY = "46f0cd694581a";
+  });
+
+  afterEach(() => {
+    delete process.env.PAYFAST_MERCHANT_ID;
+    delete process.env.PAYFAST_MERCHANT_KEY;
+  });
+
+  it("accepts an ITN for our merchant id, ignoring surrounding spaces", () => {
+    expect(itnMerchantMismatch({ merchant_id: "10000100" })).toBe(false);
+    expect(itnMerchantMismatch({ merchant_id: " 10000100 " })).toBe(false);
+  });
+
+  it("flags an ITN for another merchant", () => {
+    expect(itnMerchantMismatch({ merchant_id: "10000999" })).toBe(true);
+  });
+
+  it("does not flag an ITN without a merchant id (fail-safe)", () => {
+    expect(itnMerchantMismatch({ m_payment_id: "abc" })).toBe(false);
+    expect(itnMerchantMismatch({ merchant_id: "" })).toBe(false);
+  });
+});
+
+describe("ITN signature candidates (SEC-03, logged only)", () => {
+  // Shaped like a real ITN: PayFast posts every field, blanks included, in a
+  // fixed order, with the signature last.
+  const before =
+    "m_payment_id=abc&pf_payment_id=1089250&payment_status=COMPLETE" +
+    "&item_name=Silver+charm+%28gold%29&item_description=&amount_gross=100.00" +
+    "&name_first=Thandi&email_address=thandi%40example.com&merchant_id=10000100";
+  const md5 = (s: string) => crypto.createHash("md5").update(s).digest("hex");
+
+  beforeEach(() => {
+    process.env.PAYFAST_MERCHANT_ID = "10000100";
+    process.env.PAYFAST_MERCHANT_KEY = "46f0cd694581a";
+    process.env.PAYFAST_PASSPHRASE = "test passphrase";
+  });
+
+  afterEach(() => {
+    delete process.env.PAYFAST_MERCHANT_ID;
+    delete process.env.PAYFAST_MERCHANT_KEY;
+    delete process.env.PAYFAST_PASSPHRASE;
+  });
+
+  it("raw body: accepts PayFast's signature over the body as posted", () => {
+    const sig = md5(`${before}&passphrase=test+passphrase`);
+    expect(verifyItnSignatureFromRawBody(`${before}&signature=${sig}`)).toBe(true);
+    expect(verifyItnSignatureFromRawBody(`${before}&signature=${sig.toUpperCase()}`)).toBe(true);
+  });
+
+  it("raw body: rejects a tampered body, a wrong or malformed signature, or none", () => {
+    const sig = md5(`${before}&passphrase=test+passphrase`);
+    const tampered = before.replace("amount_gross=100.00", "amount_gross=1.00");
+    expect(verifyItnSignatureFromRawBody(`${tampered}&signature=${sig}`)).toBe(false);
+    expect(verifyItnSignatureFromRawBody(`${before}&signature=${"0".repeat(32)}`)).toBe(false);
+    expect(verifyItnSignatureFromRawBody(`${before}&signature=not-a-hash`)).toBe(false);
+    expect(verifyItnSignatureFromRawBody(before)).toBe(false);
+  });
+
+  it("raw body: signs without a passphrase when none is configured", () => {
+    delete process.env.PAYFAST_PASSPHRASE;
+    expect(verifyItnSignatureFromRawBody(`${before}&signature=${md5(before)}`)).toBe(true);
+  });
+
+  it("all fields: matches the raw-body signature, blank fields included", () => {
+    const sig = md5(`${before}&passphrase=test+passphrase`);
+    const { fields, signature } = parseItnBody(`${before}&signature=${sig}`);
+    expect(verifyItnSignatureAllFields(fields, signature)).toBe(true);
+    expect(verifyItnSignatureAllFields({ ...fields, amount_gross: "1.00" }, signature)).toBe(false);
+    expect(verifyItnSignatureAllFields(fields, "nope")).toBe(false);
+  });
+
+  it("leaves the enforced check and the payment-request signature unchanged", () => {
+    // The original check skips blank fields, so it does not match this ITN's
+    // signature: exactly why the candidates are logged before any switch.
+    const sig = md5(`${before}&passphrase=test+passphrase`);
+    const { fields } = parseItnBody(`${before}&signature=${sig}`);
+    expect(verifyItnSignature(fields, sig)).toBe(false);
+    expect(verifyItnSignature(fields, payfastSignature(fields, "test passphrase"))).toBe(true);
+    // Trimming still applies to the payment request, as before.
+    expect(payfastSignature({ item_name: " A B " }, null)).toBe(md5("item_name=A+B"));
   });
 });

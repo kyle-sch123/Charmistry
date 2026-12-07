@@ -33,6 +33,8 @@ yarn-error.log*
 # env files (can opt-in for committing if needed)
 .env*
 !.env.example
+# Wrangler's local secrets file (wrangler dev reads it); never commit it.
+.dev.vars*
 
 # vercel
 .vercel

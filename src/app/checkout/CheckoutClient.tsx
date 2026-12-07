@@ -39,6 +39,7 @@ import { useCart, selectCartSubtotal } from "@/stores/cart";
 import { getAuthBrowserClient } from "@/lib/auth/client";
 import { resolveBundleDiscount, resolveShippingPerk } from "@/lib/bundles";
 import { formatPrice } from "@/lib/utils";
+import { CHECKOUT_FIELD_LIMITS } from "@/lib/checkout-limits";
 import {
   identifyKlaviyo,
   trackStartedCheckout,
@@ -381,6 +382,15 @@ export default function CheckoutClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ code, subtotal, email: emailValue }),
       });
+      // Too many code checks from one address (security audit SEC-05).
+      // Checked before parsing, so a 429 from anywhere reads the same, and
+      // otherwise handled like any other refusal.
+      if (res.status === 429) {
+        setDiscountError("Too many attempts — please wait a minute and try again.");
+        setAppliedDiscount(null);
+        track("discount_rejected", { reason: "rate_limited", kind: discountKind(code) });
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         const reason: string = data?.error ?? "not_found";
@@ -465,7 +475,9 @@ export default function CheckoutClient({
                   ? "One or more items in your bag are no longer available"
                   : data?.error === "discount_invalid"
                     ? `Discount code is no longer valid (${discountErrorMessage(data?.reason ?? "not_found")}). Please remove it and try again.`
-                    : "Something went wrong. Please try again.";
+                    : data?.error === "rate_limited"
+                      ? "Too many attempts — please wait a minute and try again."
+                      : "Something went wrong. Please try again.";
         if (data?.error === "discount_invalid") {
           setAppliedDiscount(null);
           setDiscountError(discountErrorMessage(data?.reason ?? "not_found"));
@@ -747,6 +759,7 @@ export default function CheckoutClient({
             error={errors.email}
             autoComplete="email"
             required
+            maxLength={CHECKOUT_FIELD_LIMITS.email}
           />
           <Field
             label="Phone (optional)"
@@ -754,6 +767,7 @@ export default function CheckoutClient({
             onChange={(v) => update("phone", v)}
             type="tel"
             autoComplete="tel"
+            maxLength={CHECKOUT_FIELD_LIMITS.phone}
           />
         </Section>
 
@@ -766,6 +780,7 @@ export default function CheckoutClient({
               error={errors.firstName}
               autoComplete="given-name"
               required
+              maxLength={CHECKOUT_FIELD_LIMITS.firstName}
             />
             <Field
               label="Last name"
@@ -774,6 +789,7 @@ export default function CheckoutClient({
               error={errors.lastName}
               autoComplete="family-name"
               required
+              maxLength={CHECKOUT_FIELD_LIMITS.lastName}
             />
           </div>
           <Field
@@ -783,12 +799,14 @@ export default function CheckoutClient({
             error={errors.addressLine1}
             autoComplete="address-line1"
             required
+            maxLength={CHECKOUT_FIELD_LIMITS.addressLine1}
           />
           <Field
             label="Address line 2 (optional)"
             value={form.addressLine2 ?? ""}
             onChange={(v) => update("addressLine2", v)}
             autoComplete="address-line2"
+            maxLength={CHECKOUT_FIELD_LIMITS.addressLine2}
           />
           <div className="grid grid-cols-2 gap-4">
             <Field
@@ -798,6 +816,7 @@ export default function CheckoutClient({
               error={errors.city}
               autoComplete="address-level2"
               required
+              maxLength={CHECKOUT_FIELD_LIMITS.city}
             />
             <Field
               label="Postal code"
@@ -806,6 +825,7 @@ export default function CheckoutClient({
               error={errors.postalCode}
               autoComplete="postal-code"
               required
+              maxLength={CHECKOUT_FIELD_LIMITS.postalCode}
             />
           </div>
           <Field
@@ -1021,6 +1041,8 @@ interface FieldProps {
   required?: boolean;
   readOnly?: boolean;
   onBlur?: () => void;
+  /** Mirrors the server's cap (lib/checkout-limits) so it can never reject a typed value. */
+  maxLength?: number;
 }
 
 function Field({
@@ -1033,6 +1055,7 @@ function Field({
   required,
   readOnly,
   onBlur,
+  maxLength,
 }: FieldProps) {
   return (
     <label className="block">
@@ -1047,6 +1070,7 @@ function Field({
         autoComplete={autoComplete}
         required={required}
         readOnly={readOnly}
+        maxLength={maxLength}
         className={`w-full border ${error ? "border-red-500" : "border-ink/15"} bg-paper px-4 py-3 text-sm font-body focus:outline-none focus:border-ink transition-colors ${readOnly ? "text-ink/50" : ""}`}
       />
       {error && (

@@ -11,6 +11,7 @@ import { notFound } from "next/navigation";
 import { createAuthServerClient } from "@/lib/auth/server";
 import { formatPrice } from "@/lib/utils";
 import { shippingMethodLabel } from "@/lib/shipping";
+import { trackingHref } from "@/lib/tracking-url";
 import type { Order, OrderItem } from "@/types";
 import {
   PaymentChip,
@@ -108,9 +109,9 @@ export default async function AccountOrderDetailPage({
               {methodLabel && (
                 <Detail label="Delivery method" value={methodLabel} />
               )}
-              {order.tracking_url && (
+              {trackingHref(order.tracking_url) && (
                 <a
-                  href={order.tracking_url}
+                  href={trackingHref(order.tracking_url) ?? undefined}
                   target="_blank"
                   rel="noopener noreferrer"
                   className="sm:col-span-2 inline-block w-fit px-6 py-3 border border-ink text-[11px] tracking-[0.2em] uppercase font-body hover:bg-ink hover:text-paper transition-colors"

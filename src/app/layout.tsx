@@ -1,14 +1,14 @@
 /**
  * Root layout — html/body shell, font loading, and globally-mounted
- * components (cart drawer, GA script). Every page is wrapped by this.
+ * components (cart drawer, analytics). Every page is wrapped by this.
+ * The third-party tags (GA, Meta Pixel, Klaviyo) render on every route except
+ * /admin; see ThirdPartyTrackers.
  */
 
 import type { Metadata } from "next";
 import { Cormorant_Garamond, Outfit, Gilda_Display } from "next/font/google";
 import CartDrawer from "@/components/cart/CartDrawer";
-import GoogleAnalytics from "@/components/analytics/GoogleAnalytics";
-import MetaPixel from "@/components/analytics/MetaPixel";
-import Klaviyo from "@/components/analytics/Klaviyo";
+import ThirdPartyTrackers from "@/components/analytics/ThirdPartyTrackers";
 import JourneyTracker from "@/components/analytics/JourneyTracker";
 import "./globals.css";
 
@@ -65,9 +65,7 @@ export default function RootLayout({
           rel="dns-prefetch"
           href="https://qkgakhluqruqoifknprg.supabase.co"
         />
-        <GoogleAnalytics />
-        <MetaPixel />
-        <Klaviyo />
+        <ThirdPartyTrackers />
         <JourneyTracker />
         {children}
         <CartDrawer />

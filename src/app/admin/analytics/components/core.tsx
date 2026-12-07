@@ -1,13 +1,14 @@
 /**
- * Shared pieces of the admin analytics pages: the admin key (read with
+ * Shared pieces of the admin analytics pages: the admin session (read with
  * useSyncExternalStore, so no effect sets state), a small data hook with
  * abortable requests and delayed loaders, the page header with its view tabs,
  * the filter row, section frames, state panels, comparisons and definition
  * tooltips.
  *
- * The key behaves exactly like the other admin tools: stored under
- * KEY_STORAGE, sent as `x-admin-key`, and a 401 clears it and shows
- * "That key was rejected. Enter the current admin key."
+ * Sign-in behaves exactly like the other admin tools: the key is traded for
+ * an httpOnly session cookie (the admin session helpers in catalogue/shared),
+ * requests carry the cookie by themselves, and a 401 forgets the session and
+ * shows "That key was rejected. Enter the current admin key."
  */
 
 "use client";
@@ -23,7 +24,19 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from "react";
-import { KEY_STORAGE } from "../../catalogue/shared";
+import {
+  KEY_REJECTED_MESSAGE,
+  SESSION_MARKER,
+  TOO_MANY_ATTEMPTS_MESSAGE,
+  forgetSession,
+  isLegacyKey,
+  migrateLegacyKey,
+  openAdminSession,
+  readStoredCredential,
+  rememberSession,
+  renewAdminSession,
+  withAdminAuth,
+} from "../../catalogue/shared";
 import { IconArrowDown, IconArrowUp, IconMinus, IconRefresh } from "../icons";
 import { computeDelta, type DeltaKind } from "../lib/delta";
 import { ago, rangeCaption } from "../lib/format";
@@ -32,9 +45,22 @@ import { ui } from "../ui";
 import type { RangeKey, ResolvedRange } from "@/lib/analytics/range";
 import type { DeviceClass } from "@/lib/analytics/types";
 
-// ---- admin key ------------------------------------------------------------
+// ---- admin session --------------------------------------------------------
 
+// `key` (what useAdminKey returns) is the credential requests use:
+// SESSION_MARKER when the session cookie does the work, or an actual key sent
+// as `x-admin-key`, either one the old client left in storage (for that one
+// visit, while it moves onto a cookie) or one typed while a session couldn't
+// be set up (held here, in memory, for this page only; never stored).
 const keyListeners = new Set<() => void>();
+let memoryKey: string | null = null;
+/** Set by a 429: show the gate with "too many attempts", but keep the stored session. */
+let rateLimited = false;
+let sessionChecked = false;
+
+function notifyKey() {
+  keyListeners.forEach((l) => l());
+}
 function subscribeKey(cb: () => void) {
   keyListeners.add(cb);
   window.addEventListener("storage", cb);
@@ -44,37 +70,86 @@ function subscribeKey(cb: () => void) {
   };
 }
 function readKey(): string | null {
-  try {
-    return window.localStorage.getItem(KEY_STORAGE);
-  } catch {
-    return null;
-  }
+  if (rateLimited) return null;
+  return memoryKey ?? readStoredCredential();
+}
+function readRateLimited(): boolean {
+  return rateLimited;
+}
+function holdForRateLimit() {
+  rateLimited = true;
+  notifyKey();
 }
 const noopSubscribe = () => () => undefined;
 
 export function useAdminKey() {
   const key = useSyncExternalStore(subscribeKey, readKey, () => null);
   const hydrated = useSyncExternalStore(noopSubscribe, () => true, () => false);
-  const setKey = useCallback((value: string | null) => {
-    try {
-      if (value) window.localStorage.setItem(KEY_STORAGE, value);
-      else window.localStorage.removeItem(KEY_STORAGE);
-    } catch {
-      // private mode: the key lasts for this page only
+  useEffect(() => {
+    // Once per page load: move a key the old client left in storage onto a
+    // session cookie (this visit keeps using it as a header, so nothing
+    // refetches), or keep an existing session alive.
+    if (sessionChecked) return;
+    sessionChecked = true;
+    const stored = readStoredCredential();
+    if (isLegacyKey(stored)) {
+      memoryKey = stored;
+      void migrateLegacyKey(stored);
+    } else if (stored) {
+      renewAdminSession();
     }
-    keyListeners.forEach((l) => l());
+  }, []);
+  const setKey = useCallback((value: string | null) => {
+    rateLimited = false;
+    if (value === SESSION_MARKER) {
+      rememberSession();
+      memoryKey = null;
+    } else if (value) {
+      memoryKey = value; // the fallback: this page only, never stored
+    } else {
+      forgetSession();
+      memoryKey = null;
+    }
+    notifyKey();
   }, []);
   return { key, hydrated, setKey };
 }
 
+/**
+ * The key prompt. It sets up the session itself and hands onUnlock the
+ * credential to use: SESSION_MARKER, or the typed key when no session could be
+ * set up (see openAdminSession). A wrong key or too many attempts stay on the
+ * prompt with the reason.
+ */
 export function AdminKeyGate({ rejected, onUnlock }: { rejected: boolean; onUnlock: (key: string) => void }) {
   const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<"rejected" | "rate_limited" | null>(null);
+  const limited = useSyncExternalStore(subscribeKey, readRateLimited, () => false);
+  const inputRef = useRef<HTMLInputElement>(null);
   const id = useId();
+  const message =
+    failure === "rate_limited" || (failure === null && limited)
+      ? TOO_MANY_ATTEMPTS_MESSAGE
+      : failure === "rejected" || rejected
+        ? KEY_REJECTED_MESSAGE
+        : null;
   return (
     <form
-      onSubmit={(e) => {
+      onSubmit={async (e) => {
         e.preventDefault();
-        if (value.trim()) onUnlock(value.trim());
+        const key = value.trim();
+        if (!key || busy) return;
+        setBusy(true);
+        const outcome = await openAdminSession(key);
+        setBusy(false);
+        setValue("");
+        if (outcome === "rejected" || outcome === "rate_limited") {
+          setFailure(outcome);
+          inputRef.current?.focus();
+          return;
+        }
+        onUnlock(outcome === "ok" ? SESSION_MARKER : key);
       }}
       className="mt-8 max-w-sm space-y-4"
     >
@@ -83,22 +158,23 @@ export function AdminKeyGate({ rejected, onUnlock }: { rejected: boolean; onUnlo
           Admin key
         </label>
         <input
+          ref={inputRef}
           id={id}
           type="password"
           value={value}
           onChange={(e) => setValue(e.target.value)}
           autoFocus
           autoComplete="current-password"
-          aria-invalid={rejected || undefined}
+          aria-invalid={message ? true : undefined}
           className={ui.input}
         />
-        {rejected && (
+        {message && (
           <p role="alert" className={ui.fieldError}>
-            That key was rejected. Enter the current admin key.
+            {message}
           </p>
         )}
       </div>
-      <button type="submit" disabled={!value.trim()} className={ui.btnPrimary}>
+      <button type="submit" disabled={!value.trim() || busy} className={ui.btnPrimary}>
         Unlock
       </button>
     </form>
@@ -142,10 +218,14 @@ export function useAdminApi<T>(url: string | null, key: string | null, onUnautho
     if (!url || !key || !requestId) return;
     const ctrl = new AbortController();
     const timer = setTimeout(() => setSlowId(requestId), 100);
-    fetch(url, { headers: { "x-admin-key": key }, cache: "no-store", signal: ctrl.signal })
+    fetch(url, withAdminAuth(key, { cache: "no-store", signal: ctrl.signal }))
       .then(async (res) => {
         if (res.status === 401) {
           onUnauthorized();
+          return;
+        }
+        if (res.status === 429) {
+          holdForRateLimit();
           return;
         }
         const body = (await res.json().catch(() => null)) as T | null;

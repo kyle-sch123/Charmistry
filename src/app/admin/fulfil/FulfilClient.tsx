@@ -1,8 +1,9 @@
 /**
  * Fulfilment console (client).
  *
- * Auth: the admin key is entered once and kept in localStorage; every request
- * sends it as `x-admin-key`. A 401 clears the stored key and returns to the
+ * Auth: the admin key is entered once and traded for an httpOnly session
+ * cookie (see the admin session helpers in ../catalogue/shared), which every
+ * request then carries by itself. A 401 forgets the session and returns to the
  * gate (wrong key, or the Worker secret changed).
  *
  * Flow: list paid-but-unshipped orders (GET /api/admin/fulfil) → expand one →
@@ -14,10 +15,21 @@
 
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { formatPrice } from "@/lib/utils";
-
-const KEY_STORAGE = "charmistry-admin-key";
+import {
+  KEY_REJECTED_MESSAGE,
+  SESSION_MARKER,
+  TOO_MANY_ATTEMPTS_MESSAGE,
+  forgetSession,
+  isLegacyKey,
+  migrateLegacyKey,
+  openAdminSession,
+  readStoredCredential,
+  rememberSession,
+  renewAdminSession,
+  withAdminAuth,
+} from "../catalogue/shared";
 
 interface AdminOrder {
   id: string;
@@ -51,10 +63,15 @@ const emptyForm: FulfilForm = {
 type ShipResult = { klaviyo: "sent" | "failed" | "skipped" };
 
 export default function FulfilClient() {
+  // What requests authenticate with: SESSION_MARKER (the session cookie does
+  // the work) or, as a fallback, the key itself, held for this page only and
+  // sent as `x-admin-key` (see withAdminAuth).
   const [adminKey, setAdminKey] = useState<string | null>(null);
   const [keyInput, setKeyInput] = useState("");
   const [gateError, setGateError] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
+  const keyInputRef = useRef<HTMLInputElement>(null);
 
   const [orders, setOrders] = useState<AdminOrder[] | null>(null);
   const [listError, setListError] = useState<string | null>(null);
@@ -66,19 +83,22 @@ export default function FulfilClient() {
   const [formError, setFormError] = useState<string | null>(null);
   const [shipped, setShipped] = useState<Record<string, ShipResult>>({});
 
-  const loadOrders = useCallback(async (key: string) => {
+  const loadOrders = useCallback(async (credential: string) => {
     setLoading(true);
     setListError(null);
     try {
-      const res = await fetch("/api/admin/fulfil", {
-        headers: { "x-admin-key": key },
-        cache: "no-store",
-      });
-      if (res.status === 401) {
-        localStorage.removeItem(KEY_STORAGE);
+      const res = await fetch(
+        "/api/admin/fulfil",
+        withAdminAuth(credential, { cache: "no-store" }),
+      );
+      if (res.status === 401 || res.status === 429) {
+        // 401: the session (or key) is no longer valid, so forget it. 429: too
+        // many failed attempts from this connection; the stored session is
+        // kept, since a valid one is never limited and a reload retries it.
+        if (res.status === 401) forgetSession();
         setAdminKey(null);
         setOrders(null);
-        setGateError("That key was rejected. Enter the current admin key.");
+        setGateError(res.status === 401 ? KEY_REJECTED_MESSAGE : TOO_MANY_ATTEMPTS_MESSAGE);
         return;
       }
       if (!res.ok) throw new Error(`list failed (${res.status})`);
@@ -93,28 +113,43 @@ export default function FulfilClient() {
   }, []);
 
   // One-time hydration gate: localStorage only exists client-side, so the
-  // stored key can't be read during render without an SSR mismatch — this is
-  // the documented reason the `hydrated` flag exists. The sync setState here
-  // is deliberate, not an oversight.
+  // stored session can't be read during render without an SSR mismatch — this
+  // is the documented reason the `hydrated` flag exists. The sync setState
+  // here is deliberate, not an oversight. A key the old client left there is
+  // used as before for this visit while it moves onto a session cookie in the
+  // background.
   useEffect(() => {
-    const stored = localStorage.getItem(KEY_STORAGE);
+    const stored = readStoredCredential();
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setHydrated(true);
     if (stored) {
       setAdminKey(stored);
       loadOrders(stored);
+      if (isLegacyKey(stored)) void migrateLegacyKey(stored);
+      else renewAdminSession();
     }
   }, [loadOrders]);
 
-  function unlock(e: React.FormEvent) {
+  async function unlock(e: React.FormEvent) {
     e.preventDefault();
     const key = keyInput.trim();
-    if (!key) return;
-    localStorage.setItem(KEY_STORAGE, key);
-    setAdminKey(key);
-    setGateError(null);
+    if (!key || unlocking) return;
+    setUnlocking(true);
+    const outcome = await openAdminSession(key);
+    setUnlocking(false);
     setKeyInput("");
-    loadOrders(key);
+    if (outcome === "rejected" || outcome === "rate_limited") {
+      setGateError(outcome === "rejected" ? KEY_REJECTED_MESSAGE : TOO_MANY_ATTEMPTS_MESSAGE);
+      keyInputRef.current?.focus();
+      return;
+    }
+    // "ok": the cookie does the work from here. "unavailable": send the key as
+    // a header for this page only; it is never stored.
+    if (outcome === "ok") rememberSession();
+    const credential = outcome === "ok" ? SESSION_MARKER : key;
+    setAdminKey(credential);
+    setGateError(null);
+    loadOrders(credential);
   }
 
   function expand(order: AdminOrder) {
@@ -136,25 +171,25 @@ export default function FulfilClient() {
     setSubmitting(true);
     setFormError(null);
     try {
-      const res = await fetch("/api/admin/fulfil", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-admin-key": adminKey,
-        },
-        body: JSON.stringify({
-          orderId: order.id,
-          courier: form.courier.trim(),
-          trackingNumber: form.trackingNumber.trim(),
-          trackingUrl: form.trackingUrl.trim() || undefined,
-          waybillNumber: form.waybillNumber.trim() || undefined,
+      const res = await fetch(
+        "/api/admin/fulfil",
+        withAdminAuth(adminKey, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            orderId: order.id,
+            courier: form.courier.trim(),
+            trackingNumber: form.trackingNumber.trim(),
+            trackingUrl: form.trackingUrl.trim() || undefined,
+            waybillNumber: form.waybillNumber.trim() || undefined,
+          }),
         }),
-      });
+      );
       const data = await res.json().catch(() => null);
-      if (res.status === 401) {
-        localStorage.removeItem(KEY_STORAGE);
+      if (res.status === 401 || res.status === 429) {
+        if (res.status === 401) forgetSession();
         setAdminKey(null);
-        setGateError("That key was rejected. Enter the current admin key.");
+        setGateError(res.status === 401 ? KEY_REJECTED_MESSAGE : TOO_MANY_ATTEMPTS_MESSAGE);
         return;
       }
       if (!res.ok) {
@@ -189,6 +224,7 @@ export default function FulfilClient() {
             Admin key
           </span>
           <input
+            ref={keyInputRef}
             type="password"
             value={keyInput}
             onChange={(e) => setKeyInput(e.target.value)}
@@ -201,7 +237,7 @@ export default function FulfilClient() {
         )}
         <button
           type="submit"
-          disabled={!keyInput.trim()}
+          disabled={!keyInput.trim() || unlocking}
           className="px-8 py-3 bg-ink text-paper text-xs tracking-[0.2em] uppercase font-body hover:bg-ink-secondary transition-colors cursor-pointer disabled:opacity-50"
         >
           Unlock

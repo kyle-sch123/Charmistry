@@ -53,3 +53,60 @@ describe("trackMetaPurchase", () => {
     expect(ud).not.toHaveProperty("client_ip_address");
   });
 });
+
+describe("trackMetaPurchase: the access token never reaches an error message (SEC-22)", () => {
+  // Characters URL-encoding changes, so both spellings of the token are checked.
+  const TOKEN = "EAAB/secret+token=";
+
+  beforeEach(() => vi.stubEnv("META_CAPI_ACCESS_TOKEN", TOKEN));
+
+  async function failure(): Promise<Error> {
+    const err = await trackMetaPurchase(customer, purchase).then(
+      () => null,
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(Error);
+    return err as Error;
+  }
+
+  it("still sends the token the documented way, as the access_token query parameter", async () => {
+    await trackMetaPurchase(customer, purchase);
+    const url = new URL((fetchMock.mock.calls[0] as unknown as [string])[0]);
+    expect(`${url.origin}${url.pathname}`).toBe("https://graph.facebook.com/v21.0/123456/events");
+    expect(url.searchParams.get("access_token")).toBe(TOKEN);
+  });
+
+  it("redacts the token when the request fails and the error quotes the URL", async () => {
+    fetchMock.mockImplementationOnce(async (url: string) => {
+      throw Object.assign(new TypeError(`fetch failed: ${url}`), {
+        cause: new Error(`connect ECONNREFUSED ${url}`),
+      });
+    });
+
+    const err = await failure();
+
+    expect(err.message).toContain("Meta CAPI Purchase request failed: TypeError: fetch failed");
+    expect(err.message).toContain("[redacted]");
+    expect(err.message).not.toContain(TOKEN);
+    expect(err.message).not.toContain(encodeURIComponent(TOKEN));
+    // The original error (whose cause also quotes the URL) isn't carried along.
+    expect(err).not.toHaveProperty("cause");
+  });
+
+  it("redacts the token from a non-2xx answer that echoes it back", async () => {
+    fetchMock.mockImplementationOnce(
+      async () =>
+        new Response(`{"error":{"message":"Malformed access token ${TOKEN} (${encodeURIComponent(TOKEN)})"}}`, {
+          status: 400,
+          statusText: "Bad Request",
+        }),
+    );
+
+    const err = await failure();
+
+    expect(err.message).toContain("Meta CAPI Purchase failed: 400 Bad Request");
+    expect(err.message).toContain("Malformed access token [redacted]");
+    expect(err.message).not.toContain(TOKEN);
+    expect(err.message).not.toContain(encodeURIComponent(TOKEN));
+  });
+});
