@@ -33,6 +33,16 @@ vi.mock("@/lib/analytics/server/geo", () => ({
   readGeo: () => ({ country: "ZA", city: null }),
 }));
 
+// The real rate limiter runs; this stands in for the Workers runtime it reads
+// its bindings from. env null = not on Workers, so the limiter allows all.
+const CF = vi.hoisted(() => ({ env: null as Record<string, unknown> | null }));
+vi.mock("@opennextjs/cloudflare", () => ({
+  getCloudflareContext: () => {
+    if (!CF.env) throw new Error("not running on Workers");
+    return { env: CF.env };
+  },
+}));
+
 import { POST } from "./route";
 
 const URL_ = "http://localhost:3000/api/analytics/collect";
@@ -101,6 +111,7 @@ beforeEach(() => {
   H.state.calls = [];
   H.state.result = { data: { skipped: false }, error: null };
   H.state.throwOnCreate = false;
+  CF.env = null;
 });
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -164,5 +175,37 @@ describe("POST /api/analytics/collect", () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     H.state.throwOnCreate = true;
     expect((await POST(post(payload()))).status).toBe(204);
+  });
+
+  it("drops a batch from an address over its limit with the same silent 204 (SEC-05)", async () => {
+    const limit = vi.fn(async () => ({ success: false }));
+    CF.env = { RL_COLLECT: { limit } };
+
+    const res = await POST(post(payload(), { "cf-connecting-ip": "196.25.1.2" }));
+
+    expect(res.status).toBe(204);
+    expect(await res.text()).toBe("");
+    expect(limit).toHaveBeenCalledWith({ key: "196.25.1.2" });
+    expect(H.state.calls).toHaveLength(0);
+  });
+
+  it("stores batches as before when under the limit or when the limiter can't decide", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const ip = { "cf-connecting-ip": "196.25.1.2" };
+
+    CF.env = { RL_COLLECT: { limit: async () => ({ success: true }) } };
+    await POST(post(payload(), ip));
+    CF.env = {
+      RL_COLLECT: {
+        limit: async () => {
+          throw new Error("binding unavailable");
+        },
+      },
+    };
+    await POST(post(payload(), ip));
+    CF.env = null;
+    await POST(post(payload(), ip));
+
+    expect(H.state.calls).toHaveLength(3);
   });
 });

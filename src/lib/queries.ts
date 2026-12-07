@@ -17,6 +17,7 @@
 import { supabase } from "./supabase";
 import { pickPieceRepresentatives } from "./pieces";
 import { EVERYDAY_EDIT_BUNDLE } from "./bundles";
+import { PUBLIC_REVIEW_COLUMNS, toPublicReview, type PublicReview } from "./reviews";
 import type {
   MetalType,
   ProductWithCategory,
@@ -223,22 +224,30 @@ export async function getPieceProductIds(
  * All reviews for a piece (across its metal variants), newest first. Public
  * read via the anon client — the reviews_anon_read RLS policy allows it. The
  * caller derives the star summary with computeRatingSummary().
+ *
+ * Named columns, never `*`: reviewers' user_id isn't public (security audit
+ * SEC-17), and once anon loses column access to it a `*` read would fail. An
+ * anonymous read can't know who is looking, so nothing comes back marked as the
+ * reader's own; ReviewSection asks /api/reviews for that once it knows the
+ * shopper is signed in.
  */
 export async function getPieceReviews(
   name: string,
   categoryId: string | null,
-): Promise<Review[]> {
+): Promise<PublicReview[]> {
   const productIds = await getPieceProductIds(name, categoryId);
   if (productIds.length === 0) return [];
 
   const { data, error } = await supabase
     .from("reviews")
-    .select("*")
+    .select(PUBLIC_REVIEW_COLUMNS)
     .in("product_id", productIds)
     .order("created_at", { ascending: false });
 
   if (error) throw error;
-  return (data ?? []) as Review[];
+  return ((data ?? []) as Omit<Review, "user_id">[]).map((row) =>
+    toPublicReview(row, null),
+  );
 }
 
 /**
@@ -297,20 +306,44 @@ export async function getRelatedProducts(
   return data as ProductWithCategory[];
 }
 
+/**
+ * The PostgREST `or` filter behind searchProducts: name or description
+ * contains the term, case-insensitively. Null for a blank term.
+ *
+ * Two layers of escaping, in this order:
+ *  1. LIKE: `%`, `_` and `\` in the term are backslash-escaped so they match
+ *     literally rather than as wildcards (as before).
+ *  2. PostgREST (security audit SEC-20): the pattern is wrapped in double
+ *     quotes, with `"` and `\` backslash-escaped inside them. Unquoted, a
+ *     comma in the term started a new filter condition and a closing bracket
+ *     ended the list, so a crafted search could add conditions of its own (or
+ *     just break the query); quoted, every character is part of the value.
+ *
+ * PostgREST removes one level of backslashes from a quoted value, which is why
+ * step 1's backslashes are doubled by step 2: the pattern that reaches Postgres
+ * is exactly the one it received before quoting, so every search that used to
+ * work returns the same rows. (`*` is still PostgREST's alias for `%` in a
+ * LIKE pattern, quoted or not, so that behaves as before too.)
+ */
+export function buildProductSearchFilter(term: string): string | null {
+  const trimmed = term.trim();
+  if (!trimmed) return null;
+  const likePattern = `%${trimmed.replace(/[%_\\]/g, (c) => `\\${c}`)}%`;
+  const value = `"${likePattern.replace(/["\\]/g, (c) => `\\${c}`)}"`;
+  return `name.ilike.${value},description.ilike.${value}`;
+}
+
 export async function searchProducts(
   term: string,
   limit = 8,
 ): Promise<ProductWithCategory[]> {
-  const trimmed = term.trim();
-  if (!trimmed) return [];
-  // Escape % and _ so user input is treated as literal characters.
-  const escaped = trimmed.replace(/[%_\\]/g, (c) => `\\${c}`);
-  const pattern = `%${escaped}%`;
+  const filter = buildProductSearchFilter(term);
+  if (!filter) return [];
   const { data, error } = await supabase
     .from("products")
     .select(PRODUCT_SELECT)
     .eq("shop_hidden", false)
-    .or(`name.ilike.${pattern},description.ilike.${pattern}`)
+    .or(filter)
     .limit(limit);
 
   if (error) throw error;

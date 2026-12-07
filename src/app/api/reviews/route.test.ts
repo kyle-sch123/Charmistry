@@ -1,5 +1,5 @@
 /**
- * Route-level tests for POST /api/reviews.
+ * Route-level tests for /api/reviews: POST, DELETE and GET.
  *
  * There is no purchase gate and no sign-in gate: ANYONE may review any piece.
  * Both are deliberate policy choices that are easy to "helpfully" reintroduce,
@@ -21,9 +21,17 @@
  * The fake implements only the query shapes these two modules use (select /
  * insert / update / upsert with eq / is / in / ilike / limit / maybeSingle /
  * single, plus an order_items→orders!inner join).
+ *
+ * Like PostgREST, it returns only the columns a query named (an embed keeps
+ * the related object the fixture carries), so a column the route forgot to
+ * select is missing here exactly as in production. Upserts honour composite
+ * conflict keys, and with ignoreDuplicates plus .select() return only the rows
+ * actually inserted (ON CONFLICT DO NOTHING ... RETURNING). Every select is
+ * logged so the tests can pin that no reviews query uses `*` (SEC-17), and
+ * H.errors makes one table fail, for the fail-safe paths.
  */
 
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // --- In-memory fake Supabase (shared via vi.hoisted so the mock factory and
 // --- the test body reference the exact same db + auth state) ----------------
@@ -37,9 +45,46 @@ const H = vi.hoisted(() => {
     order_items: [],
     profiles: [],
     reviews: [],
+    review_reward_events: [],
   };
   const ctx: { user: Row | null } = { user: null };
+  // Per-table failure: an { code, message } object comes back as the query's
+  // error; an Error instance makes the query reject outright.
+  const errors: Record<string, Row | Error | undefined> = {};
+  const selects: { table: string; cols: string }[] = [];
   let idSeq = 0;
+
+  /** Top-level comma split of a select list; commas inside an embed's (...) don't count. */
+  function columnsOf(cols: string): string[] {
+    const out: string[] = [];
+    let depth = 0;
+    let current = "";
+    for (const ch of cols) {
+      if (ch === "(") depth++;
+      if (ch === ")") depth--;
+      if (ch === "," && depth === 0) {
+        out.push(current);
+        current = "";
+        continue;
+      }
+      current += ch;
+    }
+    out.push(current);
+    return out.map((c) => c.trim()).filter(Boolean);
+  }
+
+  /** The row as PostgREST would return it for this select list. */
+  function project(row: Row, cols: string): Row {
+    const names = columnsOf(cols);
+    if (names.includes("*")) return { ...row };
+    const out: Row = {};
+    for (const name of names) {
+      // `categories(name)` / `orders!inner(...)` come back under the embed's name.
+      const key = name.split("(")[0].split("!")[0].trim();
+      if (key in row) out[key] = row[key];
+    }
+    return out;
+  }
 
   function matches(row: Row, [op, col, val]: Filter): boolean {
     const v = row[col];
@@ -71,11 +116,15 @@ const H = vi.hoisted(() => {
     private values: Row | null = null;
     private rows: Row[] | null = null;
     private upsertOpts: { onConflict?: string; ignoreDuplicates?: boolean } = {};
+    // .select() chained after a write: return the written rows, projected.
+    private returning = false;
 
     constructor(private table: string) {}
 
     select(cols: string) {
       this.cols = cols;
+      selects.push({ table: this.table, cols });
+      if (this.op !== "select") this.returning = true;
       return this;
     }
     eq(col: string, val: unknown) {
@@ -142,6 +191,9 @@ const H = vi.hoisted(() => {
     }
 
     private async run(): Promise<{ data: unknown; error: unknown }> {
+      const injected = errors[this.table];
+      if (injected instanceof Error) throw injected;
+      if (injected) return { data: null, error: injected };
       try {
         return { data: this.exec(), error: null };
       } catch (e) {
@@ -159,22 +211,29 @@ const H = vi.hoisted(() => {
             ...r,
           };
           this.base().push(row);
-          return { ...row };
+          return this.returning ? project(row, this.cols) : { ...row };
         });
         return this.isSingle ? inserted[0] : inserted;
       }
 
       if (this.op === "upsert") {
-        const key = this.upsertOpts.onConflict ?? "id";
+        // onConflict may name several columns ("user_id,piece_key").
+        const keys = (this.upsertOpts.onConflict ?? "id").split(",").map((k) => k.trim());
+        const written: Row[] = [];
         for (const r of this.rows!) {
-          const existing = this.base().find((x) => x[key] === r[key]);
+          const existing = this.base().find((x) => keys.every((k) => x[k] === r[k]));
           if (existing) {
-            if (!this.upsertOpts.ignoreDuplicates) Object.assign(existing, r);
+            if (!this.upsertOpts.ignoreDuplicates) {
+              Object.assign(existing, r);
+              written.push(existing);
+            }
           } else {
-            this.base().push({ created_at: stamp, updated_at: stamp, ...r });
+            const row: Row = { created_at: stamp, updated_at: stamp, ...r };
+            this.base().push(row);
+            written.push(row);
           }
         }
-        return null;
+        return this.returning ? written.map((row) => project(row, this.cols)) : null;
       }
 
       if (this.op === "delete") {
@@ -183,7 +242,7 @@ const H = vi.hoisted(() => {
           this.filters.every((f) => matches(row, f)),
         );
         db[this.table] = rows.filter((row) => !doomed.includes(row));
-        const out = doomed.map((r) => ({ ...r }));
+        const out = doomed.map((r) => (this.returning ? project(r, this.cols) : { ...r }));
         if (this.isSingle) return out[0];
         if (this.isMaybe) return out[0] ?? null;
         return out;
@@ -194,7 +253,7 @@ const H = vi.hoisted(() => {
           this.filters.every((f) => matches(row, f)),
         );
         for (const row of targets) Object.assign(row, this.values);
-        const out = targets.map((r) => ({ ...r }));
+        const out = targets.map((r) => (this.returning ? project(r, this.cols) : { ...r }));
         if (this.isSingle) return out[0];
         if (this.isMaybe) return out[0] ?? null;
         return out;
@@ -218,7 +277,7 @@ const H = vi.hoisted(() => {
       } else {
         rows = this.base()
           .filter((row) => this.filters.every((f) => matches(row, f)))
-          .map((r) => ({ ...r }));
+          .map((r) => project(r, this.cols));
       }
       if (this.limitN != null) rows = rows.slice(0, this.limitN);
       if (this.isSingle) return rows[0];
@@ -230,8 +289,12 @@ const H = vi.hoisted(() => {
   return {
     db,
     ctx,
+    errors,
+    selects,
     reset() {
       for (const k of Object.keys(db)) db[k] = [];
+      for (const k of Object.keys(errors)) delete errors[k];
+      selects.length = 0;
       ctx.user = null;
       idSeq = 0;
     },
@@ -244,6 +307,16 @@ vi.mock("@/lib/supabase-server", () => ({
 }));
 vi.mock("@/lib/auth/server", () => ({
   getVerifiedUser: async () => H.ctx.user,
+}));
+
+// The real rate limiter runs; this stands in for the Workers runtime it reads
+// its bindings from. env null = not on Workers, so the limiter allows all.
+const CF = vi.hoisted(() => ({ env: null as Record<string, unknown> | null }));
+vi.mock("@opennextjs/cloudflare", () => ({
+  getCloudflareContext: () => {
+    if (!CF.env) throw new Error("not running on Workers");
+    return { env: CF.env };
+  },
 }));
 
 // Klaviyo is stubbed: capture the "Submitted Review" call without hitting the
@@ -259,7 +332,7 @@ vi.mock("@/lib/klaviyo", () => ({
 
 // Imported AFTER the mocks are declared. account.ts is NOT mocked — it runs for
 // real against the same fake db, which is the whole point.
-import { POST } from "./route";
+import { DELETE, GET, POST } from "./route";
 
 // --- Fixtures ---------------------------------------------------------------
 // Two metal variants of one logical piece + a decoy from another piece.
@@ -314,21 +387,28 @@ function signIn(opts: {
   };
 }
 
-async function postReview(body: unknown) {
+async function postReview(body: unknown, headers: Record<string, string> = {}) {
   const req = new Request("http://test.local/api/reviews", {
     method: "POST",
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...headers },
     body: JSON.stringify(body),
   });
   const res = await POST(req);
   const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-  return { status: res.status, json };
+  return { status: res.status, headers: res.headers, json };
+}
+
+async function getReviews(productId: string) {
+  const res = await GET(
+    new Request(`http://test.local/api/reviews?productId=${productId}`),
+  );
+  const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
+  return { status: res.status, headers: res.headers, json };
 }
 
 const VALID = { rating: 5, title: "Beautiful", body: "Wear it every day." };
 
 async function deleteReview(productId: string) {
-  const { DELETE } = await import("@/app/api/reviews/route");
   const res = await DELETE(
     new Request(`http://localhost/api/reviews?productId=${productId}`, {
       method: "DELETE",
@@ -342,6 +422,11 @@ beforeEach(() => {
   seedCatalogue();
   KLAVIYO.track.mockClear();
   KLAVIYO.configured = true;
+  CF.env = null;
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
 });
 
 describe("DELETE /api/reviews", () => {
@@ -470,9 +555,11 @@ describe("POST /api/reviews — no purchase gate", () => {
 
     expect(status).toBe(201);
     const review = json?.review as Record<string, unknown>;
-    expect(review.user_id).toBe("user-1");
+    expect(review.is_own).toBe(true);
+    expect(review).not.toHaveProperty("user_id");
     expect(review.author_name).toBe("Jane D.");
     expect(H.db.reviews).toHaveLength(1);
+    expect(H.db.reviews[0].user_id).toBe("user-1");
   });
 
   it("accepts a shopper who only ever bought a different piece", async () => {
@@ -519,8 +606,9 @@ describe("POST /api/reviews — no purchase gate", () => {
     const { status, json } = await postReview({ productId: SILVER, ...VALID });
 
     expect(status).toBe(201);
-    expect((json?.review as Record<string, unknown>).user_id).toBeNull();
+    expect((json?.review as Record<string, unknown>).is_own).toBe(false);
     expect(H.db.reviews).toHaveLength(1);
+    expect(H.db.reviews[0].user_id).toBeNull();
   });
 });
 
@@ -537,7 +625,9 @@ describe("POST /api/reviews — guest reviews", () => {
 
     expect(status).toBe(201);
     const review = json?.review as Record<string, unknown>;
-    expect(review.user_id).toBeNull();
+    expect(H.db.reviews[0].user_id).toBeNull();
+    expect(review).not.toHaveProperty("user_id");
+    expect(review.is_own).toBe(false);
     expect(review.author_name).toBe("Thandi M.");
     expect(review.rating).toBe(4);
   });
@@ -713,7 +803,8 @@ describe("POST /api/reviews — guest-order claiming", () => {
 
     expect(status).toBe(201);
     const review = json?.review as Record<string, unknown>;
-    expect(review.user_id).toBe("user-1");
+    expect(review.is_own).toBe(true);
+    expect(H.db.reviews[0].user_id).toBe("user-1");
     expect(review.product_id).toBe(GOLD);
     expect(review.rating).toBe(5);
     expect(review.author_name).toBe("Jane D.");
@@ -801,7 +892,8 @@ describe("POST /api/reviews — existing behaviour still holds", () => {
     const { status, json } = await postReview({ productId: SILVER, ...VALID });
 
     expect(status).toBe(201);
-    expect((json?.review as Record<string, unknown>).user_id).toBe("user-1");
+    expect((json?.review as Record<string, unknown>).is_own).toBe(true);
+    expect(H.db.reviews[0].user_id).toBe("user-1");
   });
 
   it("updates the existing review instead of duplicating across variants", async () => {
@@ -903,5 +995,315 @@ describe("POST /api/reviews — Klaviyo 'Submitted Review' event", () => {
     expect((json?.review as Record<string, unknown>).rating).toBe(5);
     expect(H.db.reviews).toHaveLength(1);
     expect(KLAVIYO.track).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("POST /api/reviews — per-IP rate limit (SEC-05 / SEC-10)", () => {
+  const IP = { "cf-connecting-ip": "196.25.1.2" };
+
+  it("turns away a client over its limit before reading or writing anything", async () => {
+    const limit = vi.fn(async () => ({ success: false }));
+    CF.env = { RL_REVIEWS: { limit } };
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    const { status, headers, json } = await postReview({ productId: SILVER, ...VALID }, IP);
+
+    expect(status).toBe(429);
+    expect(headers.get("Retry-After")).toBe("60");
+    expect(json).toEqual({ error: "rate_limited" });
+    expect(limit).toHaveBeenCalledWith({ key: "196.25.1.2" });
+    expect(H.selects).toHaveLength(0); // never even looked the product up
+    expect(H.db.reviews).toHaveLength(0);
+    expect(KLAVIYO.track).not.toHaveBeenCalled();
+  });
+
+  it("carries on exactly as before when under the limit or when the limiter can't decide", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    CF.env = { RL_REVIEWS: { limit: async () => ({ success: true }) } };
+    expect((await postReview({ productId: SILVER, ...VALID }, IP)).status).toBe(201);
+
+    // Fails open: a broken binding, no binding at all, and no client IP.
+    CF.env = {
+      RL_REVIEWS: {
+        limit: async () => {
+          throw new Error("binding unavailable");
+        },
+      },
+    };
+    expect((await postReview({ productId: SILVER, rating: 4, body: "Edit one." }, IP)).status).toBe(200);
+    CF.env = null;
+    expect((await postReview({ productId: SILVER, rating: 3, body: "Edit two." }, IP)).status).toBe(200);
+    CF.env = { RL_REVIEWS: { limit: async () => ({ success: false }) } };
+    expect((await postReview({ productId: SILVER, rating: 2, body: "Edit three." })).status).toBe(200);
+
+    expect(H.db.reviews).toHaveLength(1);
+    expect(H.db.reviews[0].rating).toBe(2);
+  });
+
+  it("limits only submitting: reading the list and deleting your own review never are", async () => {
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+    await postReview({ productId: SILVER, ...VALID });
+
+    const limit = vi.fn(async () => ({ success: false }));
+    CF.env = { RL_REVIEWS: { limit } };
+
+    const listed = await GET(
+      new Request(`http://test.local/api/reviews?productId=${SILVER}`, { headers: IP }),
+    );
+    const deleted = await DELETE(
+      new Request(`http://test.local/api/reviews?productId=${SILVER}`, {
+        method: "DELETE",
+        headers: IP,
+      }),
+    );
+
+    expect(listed.status).toBe(200);
+    expect(deleted.status).toBe(200);
+    expect(limit).not.toHaveBeenCalled();
+  });
+});
+
+describe("POST /api/reviews — the review reward fires once per account per piece (SEC-16)", () => {
+  it("records the reward against the account and the piece when it fires", async () => {
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    await postReview({ productId: GOLD, ...VALID });
+
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(1);
+    // pieceKeyOf(): trimmed lower-case name + category, shared by every metal.
+    expect(H.db.review_reward_events).toEqual([
+      expect.objectContaining({ user_id: "user-1", piece_key: "aurora ring|cat-rings" }),
+    ]);
+  });
+
+  it("does not fire again when the review is deleted and posted again, on either metal", async () => {
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    expect((await postReview({ productId: SILVER, ...VALID })).status).toBe(201);
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(1);
+
+    for (const productId of [SILVER, GOLD]) {
+      expect((await deleteReview(productId)).status).toBe(200);
+      // Still saved as a brand-new review, exactly as before. Only the coupon is held back.
+      const again = await postReview({ productId, rating: 4, body: "Posting it again." });
+      expect(again.status).toBe(201);
+      expect(again.json?.review).toMatchObject({ is_own: true, rating: 4 });
+    }
+
+    expect(H.db.reviews).toHaveLength(1);
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(1);
+    expect(H.db.review_reward_events).toHaveLength(1);
+  });
+
+  it("still fires for the same account's first review of a different piece", async () => {
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    await postReview({ productId: SILVER, ...VALID });
+    await postReview({ productId: DECOY, ...VALID });
+
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(2);
+    const pieces = KLAVIYO.track.mock.calls.map(
+      (call) => (call[2] as Record<string, unknown>).ProductName,
+    );
+    expect(pieces).toEqual(["Aurora Ring", "Nova Pendant"]);
+  });
+
+  it("still fires for every account that reviews the same piece", async () => {
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+    await postReview({ productId: SILVER, ...VALID });
+
+    seedProfile("user-2", "Sam", "K");
+    signIn({ id: "user-2", email: "sam@x.com" });
+    await postReview({ productId: GOLD, ...VALID });
+
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(2);
+    expect(H.db.review_reward_events.map((r) => r.user_id).sort()).toEqual(["user-1", "user-2"]);
+  });
+
+  it("spends nothing when no event is sent: Klaviyo off, or a guest review", async () => {
+    KLAVIYO.configured = false;
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+    await postReview({ productId: SILVER, ...VALID });
+
+    KLAVIYO.configured = true;
+    H.ctx.user = null;
+    await postReview({ productId: SILVER, rating: 4, body: "Lovely.", name: "Jo" });
+
+    expect(H.db.reviews).toHaveLength(2);
+    expect(H.db.review_reward_events).toHaveLength(0);
+    expect(KLAVIYO.track).not.toHaveBeenCalled();
+  });
+
+  it("fires every time, exactly as before, until migration 017 is applied", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    // A fresh copy of the route, so its say-it-once latch starts unset
+    // whatever ran before this test.
+    vi.resetModules();
+    const route = await import("./route");
+    const post = async (body: unknown) =>
+      (
+        await route.POST(
+          new Request("http://test.local/api/reviews", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          }),
+        )
+      ).status;
+    H.errors.review_reward_events = {
+      code: "PGRST205",
+      message: "Could not find the table 'public.review_reward_events' in the schema cache",
+    };
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    expect(await post({ productId: SILVER, ...VALID })).toBe(201);
+    expect((await deleteReview(SILVER)).status).toBe(200);
+    expect(await post({ productId: SILVER, ...VALID })).toBe(201);
+    expect(await post({ productId: DECOY, ...VALID })).toBe(201);
+
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(3);
+    const missingTableWarnings = warn.mock.calls.filter(([message]) =>
+      String(message).includes("review_reward_events is missing"),
+    );
+    expect(missingTableWarnings).toHaveLength(1);
+  });
+
+  it("treats Postgres's own 'no such table' (42P01) the same way", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    H.errors.review_reward_events = {
+      code: "42P01",
+      message: 'relation "public.review_reward_events" does not exist',
+    };
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    await postReview({ productId: SILVER, ...VALID });
+    await deleteReview(SILVER);
+    await postReview({ productId: SILVER, ...VALID });
+
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(2);
+  });
+
+  it("fires, as before, when recording the reward fails for any other reason", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    H.errors.review_reward_events = {
+      code: "42501",
+      message: "permission denied for table review_reward_events",
+    };
+    expect((await postReview({ productId: SILVER, ...VALID })).status).toBe(201);
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(1);
+    expect(error).toHaveBeenCalledWith(
+      expect.stringContaining("reward claim failed"),
+      expect.objectContaining({ code: "42501" }),
+    );
+
+    // The client rejecting outright (a network failure) is no different.
+    H.errors.review_reward_events = new Error("fetch failed");
+    await deleteReview(SILVER);
+    expect((await postReview({ productId: SILVER, ...VALID })).status).toBe(201);
+    expect(KLAVIYO.track).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("/api/reviews — no reviewer id leaves the route (SEC-17)", () => {
+  async function seedThreeReviews() {
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+    await postReview({ productId: SILVER, rating: 5, body: "Mine." });
+
+    seedProfile("user-2", "Sam", "K");
+    signIn({ id: "user-2", email: "sam@x.com" });
+    await postReview({ productId: GOLD, rating: 4, body: "Sam's." });
+
+    H.ctx.user = null;
+    await postReview({ productId: SILVER, rating: 3, body: "A guest's.", name: "Jo" });
+  }
+
+  it("GET lists every review of the piece without user_id, marking only the caller's own", async () => {
+    await seedThreeReviews();
+    signIn({ id: "user-1", email: "jane@x.com" });
+
+    const { status, json } = await getReviews(GOLD);
+
+    expect(status).toBe(200);
+    const reviews = json?.reviews as Record<string, unknown>[];
+    expect(reviews).toHaveLength(3);
+    for (const review of reviews) {
+      expect(review).not.toHaveProperty("user_id");
+      expect(typeof review.is_own).toBe("boolean");
+    }
+    expect(reviews.filter((r) => r.is_own).map((r) => r.body)).toEqual(["Mine."]);
+    expect(json?.summary).toMatchObject({ average: 4, count: 3 });
+  });
+
+  it("GET marks nothing as own for a signed-out visitor, and never a guest's review", async () => {
+    await seedThreeReviews();
+
+    H.ctx.user = null;
+    const signedOut = await getReviews(SILVER);
+    const signedOutList = signedOut.json?.reviews as Record<string, unknown>[];
+    expect(signedOutList).toHaveLength(3);
+    expect(signedOutList.every((r) => r.is_own === false)).toBe(true);
+
+    // An account with no review here: the guest row (user_id null) isn't theirs either.
+    seedProfile("user-3", "Kim", "L");
+    signIn({ id: "user-3", email: "kim@x.com" });
+    const stranger = await getReviews(SILVER);
+    const strangerList = stranger.json?.reviews as Record<string, unknown>[];
+    expect(strangerList.every((r) => r.is_own === false)).toBe(true);
+  });
+
+  it("GET can't be kept by a shared cache, because is_own differs per caller", async () => {
+    const { status, headers } = await getReviews(SILVER);
+
+    expect(status).toBe(200);
+    expect(headers.get("Cache-Control")).toBe("private, no-store");
+  });
+
+  it("POST returns the saved review without user_id: own for an account, never for a guest", async () => {
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+    const created = await postReview({ productId: SILVER, ...VALID });
+    const edited = await postReview({ productId: GOLD, rating: 3, body: "Edited." });
+
+    H.ctx.user = null;
+    const guest = await postReview({ productId: SILVER, ...VALID, name: "Jo" });
+
+    expect(created.status).toBe(201);
+    expect(created.json?.review).toMatchObject({ is_own: true, author_name: "Jane D." });
+    expect(edited.status).toBe(200);
+    expect(edited.json?.review).toMatchObject({ is_own: true, rating: 3 });
+    expect(guest.status).toBe(201);
+    expect(guest.json?.review).toMatchObject({ is_own: false, author_name: "Jo" });
+    for (const { json } of [created, edited, guest]) {
+      expect(json?.review).not.toHaveProperty("user_id");
+    }
+  });
+
+  it("names its columns on every reviews query; none uses *", async () => {
+    seedProfile("user-1");
+    signIn({ id: "user-1", email: "jane@x.com" });
+    await postReview({ productId: SILVER, ...VALID });
+    await postReview({ productId: SILVER, rating: 4, body: "Edited." });
+    await getReviews(SILVER);
+    await deleteReview(SILVER);
+
+    const reviewSelects = H.selects.filter((s) => s.table === "reviews").map((s) => s.cols);
+    expect(reviewSelects.length).toBeGreaterThanOrEqual(6);
+    for (const cols of reviewSelects) expect(cols).not.toContain("*");
   });
 });

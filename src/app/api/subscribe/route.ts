@@ -26,6 +26,13 @@
  * unique index on (email_canonical) where active=true enforces one welcome
  * code per real inbox at the DB level, making concurrent subscribes
  * race-safe and making alias-based abuse impossible.
+ *
+ * Abuse limits (security audit SEC-05 / SEC-11): every call can create a
+ * Resend contact and send an email from the shop's domain, from the same
+ * Resend account that carries sign-in codes and order confirmations, so one
+ * address gets five tries a minute (RL_SUBSCRIBE) before a 429. The welcome
+ * code in the response and the 409 for a known address stay as they are; both
+ * are what the sign-up form shows the shopper.
  */
 
 export const runtime = "nodejs";
@@ -35,6 +42,7 @@ import { Resend } from "resend";
 import { welcomeEmailHtml } from "@/lib/email-templates";
 import { createServerSupabase } from "@/lib/supabase-server";
 import { canonicaliseEmail } from "@/lib/email";
+import { isRateLimited, rateLimitedResponse } from "@/lib/rate-limit";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 // Crockford-style alphabet — no 0/O or 1/I confusion, no lowercase.
@@ -50,6 +58,11 @@ function generateDiscountCode(): string {
 }
 
 export async function POST(request: Request) {
+  // Per-IP flood guard, before any other work. It fails open (no binding in
+  // local dev, no client IP, a binding error), so those cases behave exactly
+  // as they did before the limit existed.
+  if (await isRateLimited("RL_SUBSCRIBE", request)) return rateLimitedResponse();
+
   // Guard: env vars must be present
   if (!process.env.RESEND_API_KEY || !process.env.RESEND_AUDIENCE_ID || !process.env.RESEND_FROM_EMAIL) {
     return Response.json({ error: "Server misconfigured" }, { status: 500 });
@@ -113,7 +126,10 @@ export async function POST(request: Request) {
     if (msg.includes("already") || msg.includes("exist")) {
       return Response.json({ error: "already_subscribed" }, { status: 409 });
     }
-    return Response.json({ error: "service_error", detail: err.message }, { status: 500 });
+    // Resend's message is logged above and stays server-side: it can describe
+    // the account's configuration, and the form shows the same generic error
+    // either way.
+    return Response.json({ error: "service_error" }, { status: 500 });
   }
 
   if (!contactData?.id) {

@@ -46,15 +46,22 @@ import {
 import { resolveBundleDiscount, resolveShippingPerk } from "@/lib/bundles";
 import { decrementProductStock } from "@/lib/inventory";
 import { recordOrderAttribution } from "@/lib/analytics/server/attribution";
+import { isRateLimited, rateLimitedResponse } from "@/lib/rate-limit";
+import { CHECKOUT_FIELD_LIMITS } from "@/lib/checkout-limits";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Hard caps so a hostile payload can't OOM the server or build a
 // thousand-item PayFast form.
 const MAX_LINE_QTY = 99;
 const MAX_LINES = 50;
+// A full 50-line cart plus the attribution claim is a few KB; anything near
+// this is not a real checkout (security audit SEC-09).
+const MAX_BODY_BYTES = 64 * 1024;
 
 interface ClientCartLine {
   id: string;
@@ -112,10 +119,27 @@ function getSiteUrl(request: Request): string {
 }
 
 export async function POST(request: Request) {
+  // Turns away a burst from one client (SEC-05). Fails open, and the limit in
+  // wrangler.toml is far above what a real shopper does.
+  if (await isRateLimited("RL_CHECKOUT", request)) {
+    return rateLimitedResponse();
+  }
+
+  const declaredLength = Number(request.headers.get("content-length") ?? 0);
+  if (declaredLength > MAX_BODY_BYTES) {
+    return Response.json({ error: "payload_too_large" }, { status: 413 });
+  }
   let body: CheckoutBody;
   try {
-    body = (await request.json()) as CheckoutBody;
+    const raw = await request.text();
+    if (new TextEncoder().encode(raw).byteLength > MAX_BODY_BYTES) {
+      return Response.json({ error: "payload_too_large" }, { status: 413 });
+    }
+    body = JSON.parse(raw) as CheckoutBody;
   } catch {
+    return Response.json({ error: "Invalid JSON body" }, { status: 400 });
+  }
+  if (!body || typeof body !== "object") {
     return Response.json({ error: "Invalid JSON body" }, { status: 400 });
   }
 
@@ -133,6 +157,21 @@ export async function POST(request: Request) {
   const postalCode = required("Postal code", str(customer.postalCode), errors);
   const country = str(customer.country) || "ZA";
   const notes = str(customer.notes).slice(0, 500);
+
+  const L = CHECKOUT_FIELD_LIMITS;
+  for (const [label, value, max] of [
+    ["Email", email, L.email],
+    ["First name", firstName, L.firstName],
+    ["Last name", lastName, L.lastName],
+    ["Phone", phone, L.phone],
+    ["Address", addressLine1, L.addressLine1],
+    ["Address line 2", addressLine2, L.addressLine2],
+    ["City", city, L.city],
+    ["Postal code", postalCode, L.postalCode],
+    ["Country", country, L.country],
+  ] as const) {
+    if (value.length > max) errors.push(`${label} is too long (${max} characters max)`);
+  }
 
   const rawLines = Array.isArray(body.lines) ? body.lines : [];
   if (rawLines.length === 0) errors.push("Cart is empty");
@@ -163,6 +202,11 @@ export async function POST(request: Request) {
   }
 
   const productIds = Array.from(lineMap.keys());
+  // products.id is a uuid, so anything else can't be a real product. Answer as
+  // for a product that no longer exists rather than sending junk to Postgres.
+  if (!productIds.every((id) => UUID_RE.test(id))) {
+    return Response.json({ error: "product_unavailable" }, { status: 409 });
+  }
   const supabase = createServerSupabase();
 
   // Fetch authoritative product data. Never trust client prices. The category
@@ -347,6 +391,10 @@ export async function POST(request: Request) {
       shipping_cost: shippingCost,
       shipping_method: shippingMethodDef.id,
       discount_code: discountCodeText,
+      // The discount_codes row whose use this order consumes (null for a
+      // bundle or no code), so cancelling or abandoning it can give that exact
+      // use back (SEC-08, migration 016).
+      discount_code_id: discountCodeId,
       discount_amount: discountAmount,
       total,
       currency: "ZAR",

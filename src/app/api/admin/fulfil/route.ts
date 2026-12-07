@@ -26,7 +26,7 @@
  */
 
 import { createServerSupabase } from "@/lib/supabase-server";
-import { isAuthorized } from "@/lib/admin-auth";
+import { adminUnauthorizedResponse, isAuthorized } from "@/lib/admin-auth";
 import { trackKlaviyoEvent, isKlaviyoConfigured } from "@/lib/klaviyo";
 import {
   KLAVIYO_BRAND,
@@ -36,6 +36,7 @@ import {
   klaviyoCategoriesFor,
 } from "@/lib/klaviyo-orders";
 import { shippingMethodLabel } from "@/lib/shipping";
+import { isUnsafeTrackingUrl } from "@/lib/tracking-url";
 import type { Order, OrderItem } from "@/types";
 
 export const runtime = "nodejs";
@@ -47,7 +48,7 @@ const UUID_RE =
 /** Paid orders that still need to ship, newest first, with their line items. */
 export async function GET(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   const supabase = createServerSupabase();
@@ -115,7 +116,7 @@ interface FulfilBody {
 
 export async function POST(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   let body: FulfilBody;
@@ -142,6 +143,11 @@ export async function POST(request: Request) {
   }
   if (!trackingNumber) {
     return Response.json({ error: "tracking_number_required" }, { status: 400 });
+  }
+  // The customer's order page links to this (SEC-22). Anything else typed is
+  // kept as-is; the page only ever renders http(s) links.
+  if (trackingUrl && isUnsafeTrackingUrl(trackingUrl)) {
+    return Response.json({ error: "invalid_tracking_url" }, { status: 400 });
   }
 
   const supabase = createServerSupabase();

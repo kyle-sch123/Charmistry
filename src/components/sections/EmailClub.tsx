@@ -142,9 +142,9 @@ export default function EmailClub() {
               You&apos;re already on the list.
             </motion.p>
           )}
-          {status === "error" && (
+          {(status === "error" || status === "rate_limited") && (
             <motion.p
-              key="error"
+              key={status}
               className="mt-5 text-ink-tertiary uppercase"
               style={{
                 fontFamily: "var(--font-body)",
@@ -155,7 +155,9 @@ export default function EmailClub() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0 }}
             >
-              Something went wrong — please try again.
+              {status === "rate_limited"
+                ? "Too many attempts — please wait a minute and try again."
+                : "Something went wrong — please try again."}
             </motion.p>
           )}
         </AnimatePresence>

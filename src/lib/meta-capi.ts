@@ -54,6 +54,20 @@ export function isMetaCapiConfigured(): boolean {
   return Boolean(getPixelId() && getAccessToken());
 }
 
+/**
+ * Strip the access token, raw or URL-encoded, from text bound for an error
+ * message (security audit SEC-22). The token travels as the documented
+ * `access_token` query parameter, and a failed fetch can quote the request
+ * URL in its message, so nothing that might be logged leaves here with it.
+ */
+function redactToken(text: string, token: string): string {
+  return text
+    .split(token)
+    .join("[redacted]")
+    .split(encodeURIComponent(token))
+    .join("[redacted]");
+}
+
 // SHA-256 hex via Web Crypto — available on both the Node runtime (Node 20+)
 // and Cloudflare's workerd, so no `node:crypto` import (which workerd lacks).
 async function sha256Hex(input: string): Promise<string> {
@@ -194,16 +208,28 @@ export async function trackMetaPurchase(
     accessToken,
   )}`;
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify(body),
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  } catch (err) {
+    // Rethrown as a fresh Error without `cause`: the original's message or
+    // cause can carry the full request URL, token included, and whoever
+    // catches this may log it.
+    const detail = err instanceof Error ? `${err.name}: ${err.message}` : "unknown error";
+    throw new Error(`Meta CAPI Purchase request failed: ${redactToken(detail, accessToken)}`);
+  }
 
   if (!response.ok) {
     const text = await response.text().catch(() => "");
     throw new Error(
-      `Meta CAPI Purchase failed: ${response.status} ${response.statusText} - ${text}`,
+      redactToken(
+        `Meta CAPI Purchase failed: ${response.status} ${response.statusText} - ${text}`,
+        accessToken,
+      ),
     );
   }
 }

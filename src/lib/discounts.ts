@@ -66,7 +66,12 @@ export async function resolveDiscount(
     return "expired";
   }
   if (data.max_uses != null && data.uses_count >= data.max_uses) {
-    return "max_uses_reached";
+    // Uses held by orders that were never paid don't count (audit SEC-08):
+    // free those first, and only then call the code exhausted.
+    const freed = await releaseStaleDiscountUses(supabase, data.id);
+    if (freed <= 0 || data.uses_count - freed >= data.max_uses) {
+      return "max_uses_reached";
+    }
   }
   if (Number(data.min_order_amount) > subtotal) return "min_order_not_met";
   // Email-bound codes require the customer's email and must match exactly.
@@ -118,4 +123,78 @@ export async function refundDiscount(
 ): Promise<void> {
   const { error } = await supabase.rpc("refund_discount_code", { code_id: codeId });
   if (error) console.error("refund_discount_code rpc failed", error);
+}
+
+/*
+ * Releasing uses held by unpaid orders (security audit SEC-08).
+ *
+ * A typed code's use is consumed when checkout creates the order, before any
+ * payment, so without these an unpaid order holds its use forever and anyone
+ * who knows a limited public code can exhaust it without paying. Checkout
+ * stamps discount_code_id on the order (migration 016) so a release always
+ * refunds the code that was actually consumed, and discount_released_at makes
+ * every release happen at most once. All three are best-effort: they never
+ * throw and never change what the calling route answers.
+ */
+
+/**
+ * Give back the use held by an order that just became cancelled or failed.
+ * Call only after this request's own conditional update moved the order.
+ */
+export async function releaseOrderDiscount(
+  supabase: SupabaseClient,
+  orderId: string,
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc("release_order_discount", {
+      p_order_id: orderId,
+    });
+    if (error) console.error("release_order_discount rpc failed", { orderId, error });
+  } catch (err) {
+    console.error("release_order_discount threw", { orderId, err });
+  }
+}
+
+/**
+ * A released order was paid after all (PayFast lets a cancelled order complete
+ * in the same session): count its use again. Over-issues by one at worst when
+ * the last use went to someone else in between, which beats refusing a payment.
+ */
+export async function reclaimOrderDiscount(
+  supabase: SupabaseClient,
+  orderId: string,
+): Promise<void> {
+  try {
+    const { error } = await supabase.rpc("reclaim_order_discount", {
+      p_order_id: orderId,
+    });
+    if (error) console.error("reclaim_order_discount rpc failed", { orderId, error });
+  } catch (err) {
+    console.error("reclaim_order_discount threw", { orderId, err });
+  }
+}
+
+/**
+ * Free the uses of a code held by orders still unpaid after a grace period
+ * (the database decides the period). Returns how many uses were freed; 0 on
+ * any error, so callers fall back to treating the code as exhausted, as before.
+ */
+export async function releaseStaleDiscountUses(
+  supabase: SupabaseClient,
+  codeId: string,
+): Promise<number> {
+  try {
+    const { data, error } = await supabase.rpc("release_stale_discount_uses", {
+      p_code_id: codeId,
+    });
+    if (error) {
+      console.error("release_stale_discount_uses rpc failed", { codeId, error });
+      return 0;
+    }
+    const freed = Number(data);
+    return Number.isFinite(freed) && freed > 0 ? freed : 0;
+  } catch (err) {
+    console.error("release_stale_discount_uses threw", { codeId, err });
+    return 0;
+  }
 }

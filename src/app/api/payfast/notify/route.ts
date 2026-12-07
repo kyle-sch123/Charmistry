@@ -32,10 +32,14 @@
 import { Resend } from "resend";
 import { createServerSupabase } from "@/lib/supabase-server";
 import {
+  itnMerchantMismatch,
   parseItnBody,
   verifyItnSignature,
+  verifyItnSignatureAllFields,
+  verifyItnSignatureFromRawBody,
   validateItnWithPayFast,
 } from "@/lib/payfast";
+import { reclaimOrderDiscount, releaseOrderDiscount } from "@/lib/discounts";
 import { trackKlaviyoEvent, isKlaviyoConfigured } from "@/lib/klaviyo";
 import { trackMetaPurchase, isMetaCapiConfigured } from "@/lib/meta-capi";
 import { readCapiContext } from "@/lib/analytics/server/attribution";
@@ -67,6 +71,12 @@ export async function POST(request: Request) {
   // where (if anywhere) it's being rejected. Logged at info level; remove or
   // downgrade once the pending-order issue is confirmed resolved.
   const localSigOk = Boolean(signature) && verifyItnSignature(fields, signature);
+  // Two stricter recomputes, logged next to the original and NOT enforced yet
+  // (security audit SEC-03). Once real ITNs show which one matches, that one
+  // becomes a hard check; see lib/payfast.ts.
+  const rawSigOk = Boolean(signature) && verifyItnSignatureFromRawBody(rawBody);
+  const allFieldsSigOk =
+    Boolean(signature) && verifyItnSignatureAllFields(fields, signature);
   console.log("PayFast ITN: received", {
     fieldKeys: Object.keys(fields),
     m_payment_id: fields.m_payment_id,
@@ -74,7 +84,19 @@ export async function POST(request: Request) {
     amount_gross: fields.amount_gross,
     hasSignature: Boolean(signature),
     localSignatureMatch: localSigOk,
+    rawSignatureMatch: rawSigOk,
+    allFieldsSignatureMatch: allFieldsSigOk,
   });
+
+  // An ITN for another PayFast merchant is never ours, however genuine
+  // (SEC-03). Checked before we relay anything to PayFast's validate endpoint.
+  if (itnMerchantMismatch(fields)) {
+    console.warn("PayFast ITN: merchant_id is not ours — ignoring", {
+      m_payment_id: fields.m_payment_id,
+      merchant_id: fields.merchant_id,
+    });
+    return new Response("Merchant mismatch", { status: 400 });
+  }
 
   // Authoritative gate: ask PayFast's own server to confirm it emitted this
   // ITN. This is the source of truth and defends against forged callbacks.
@@ -119,11 +141,14 @@ export async function POST(request: Request) {
     // can see what happened without us digging into the PayFast dashboard.
     const supabase = createServerSupabase();
     const nextStatus = paymentStatus === "CANCELLED" ? "cancelled" : "failed";
-    await supabase
+    const { data: moved } = await supabase
       .from("orders")
       .update({ status: nextStatus, payfast_pf_payment_id: pfPaymentId })
       .eq("id", orderId)
-      .eq("status", "pending");
+      .eq("status", "pending")
+      .select("id");
+    // The order won't be paid: give its discount-code use back (SEC-08).
+    if (moved && moved.length > 0) await releaseOrderDiscount(supabase, orderId);
     return new Response(`Status ${paymentStatus}`, { status: 200 });
   }
 
@@ -146,11 +171,13 @@ export async function POST(request: Request) {
       expected: expectedTotal,
       received: amountGross,
     });
-    await supabase
+    const { data: moved } = await supabase
       .from("orders")
       .update({ status: "failed", payfast_pf_payment_id: pfPaymentId })
       .eq("id", orderId)
-      .eq("status", "pending");
+      .eq("status", "pending")
+      .select("id");
+    if (moved && moved.length > 0) await releaseOrderDiscount(supabase, orderId);
     return new Response("Amount mismatch", { status: 200 });
   }
 
@@ -195,6 +222,11 @@ export async function POST(request: Request) {
   if (!updatedRows || updatedRows.length === 0) {
     return new Response("Already processed (race)", { status: 200 });
   }
+
+  // If cancelling or abandoning this order had given its discount-code use
+  // back (SEC-08), it's paid after all: count the use again. A no-op in the
+  // database unless a release happened; best-effort and never throws.
+  if (order.discount_code) await reclaimOrderDiscount(supabase, orderId);
 
   const [{ data: latestOrder }, { data: items }] = await Promise.all([
     supabase.from("orders").select("*").eq("id", orderId).single<Order>(),

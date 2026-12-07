@@ -1,8 +1,9 @@
 /**
  * Catalogue console (client).
  *
- * Auth mirrors the fulfilment page: the admin key is entered once, kept in
- * localStorage, and sent as `x-admin-key` on every request; a 401 clears it and
+ * Auth mirrors the fulfilment page: the admin key is entered once and traded
+ * for an httpOnly session cookie (see the admin session helpers in ./shared),
+ * which every request then carries by itself; a 401 forgets the session and
  * drops back to the gate. Loads all pieces + categories in one GET, then lets
  * the owner create products, edit them, manage photos, manage categories, and
  * set the shipping prices charged at checkout.
@@ -10,8 +11,22 @@
 
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { KEY_STORAGE, type AdminCategory, type AdminPiece } from "./shared";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  KEY_REJECTED_MESSAGE,
+  SESSION_MARKER,
+  TOO_MANY_ATTEMPTS_MESSAGE,
+  forgetSession,
+  isLegacyKey,
+  migrateLegacyKey,
+  openAdminSession,
+  readStoredCredential,
+  rememberSession,
+  renewAdminSession,
+  withAdminAuth,
+  type AdminCategory,
+  type AdminPiece,
+} from "./shared";
 import PieceEditor from "./PieceEditor";
 import NewProductForm from "./NewProductForm";
 import CategoryManager from "./CategoryManager";
@@ -20,10 +35,15 @@ import ShippingManager from "./ShippingManager";
 type AdminRequest = (input: string, init?: RequestInit) => Promise<Response>;
 
 export default function CatalogueClient() {
+  // What requests authenticate with: SESSION_MARKER (the session cookie does
+  // the work) or, as a fallback, the key itself, held for this page only and
+  // sent as `x-admin-key` (see withAdminAuth).
   const [adminKey, setAdminKey] = useState<string | null>(null);
   const [keyInput, setKeyInput] = useState("");
   const [gateError, setGateError] = useState<string | null>(null);
   const [hydrated, setHydrated] = useState(false);
+  const [unlocking, setUnlocking] = useState(false);
+  const keyInputRef = useRef<HTMLInputElement>(null);
 
   const [pieces, setPieces] = useState<AdminPiece[] | null>(null);
   const [categories, setCategories] = useState<AdminCategory[]>([]);
@@ -35,14 +55,15 @@ export default function CatalogueClient() {
 
   const request = useCallback<AdminRequest>(
     async (input, init) => {
-      const headers = new Headers(init?.headers);
-      if (adminKey) headers.set("x-admin-key", adminKey);
-      const res = await fetch(input, { ...init, headers });
-      if (res.status === 401) {
-        localStorage.removeItem(KEY_STORAGE);
+      const res = await fetch(input, withAdminAuth(adminKey, init));
+      if (res.status === 401 || res.status === 429) {
+        // 401: the session (or key) is no longer valid, so forget it. 429: too
+        // many failed attempts from this connection; the stored session is
+        // kept, since a valid one is never limited and a reload retries it.
+        if (res.status === 401) forgetSession();
         setAdminKey(null);
         setPieces(null);
-        setGateError("That key was rejected. Enter the current admin key.");
+        setGateError(res.status === 401 ? KEY_REJECTED_MESSAGE : TOO_MANY_ATTEMPTS_MESSAGE);
       }
       return res;
     },
@@ -54,7 +75,7 @@ export default function CatalogueClient() {
     setListError(null);
     try {
       const res = await request("/api/admin/products", { cache: "no-store" });
-      if (res.status === 401) return;
+      if (res.status === 401 || res.status === 429) return;
       if (!res.ok) throw new Error(`list failed (${res.status})`);
       const data = (await res.json()) as {
         pieces: AdminPiece[];
@@ -70,12 +91,17 @@ export default function CatalogueClient() {
     }
   }, [request]);
 
-  // Hydrate the stored key once (localStorage is client-only).
+  // Hydrate the stored session once (localStorage is client-only). A key the
+  // old client left there is used as before for this visit while it moves
+  // onto a session cookie in the background.
   useEffect(() => {
-    const stored = localStorage.getItem(KEY_STORAGE);
+    const stored = readStoredCredential();
     // eslint-disable-next-line react-hooks/set-state-in-effect
     setHydrated(true);
-    if (stored) setAdminKey(stored);
+    if (!stored) return;
+    setAdminKey(stored);
+    if (isLegacyKey(stored)) void migrateLegacyKey(stored);
+    else renewAdminSession();
   }, []);
 
   // Load whenever we have a key (also re-runs after unlock).
@@ -84,14 +110,24 @@ export default function CatalogueClient() {
     if (adminKey) loadData();
   }, [adminKey, loadData]);
 
-  function unlock(e: React.FormEvent) {
+  async function unlock(e: React.FormEvent) {
     e.preventDefault();
     const key = keyInput.trim();
-    if (!key) return;
-    localStorage.setItem(KEY_STORAGE, key);
-    setAdminKey(key);
-    setGateError(null);
+    if (!key || unlocking) return;
+    setUnlocking(true);
+    const outcome = await openAdminSession(key);
+    setUnlocking(false);
     setKeyInput("");
+    if (outcome === "rejected" || outcome === "rate_limited") {
+      setGateError(outcome === "rejected" ? KEY_REJECTED_MESSAGE : TOO_MANY_ATTEMPTS_MESSAGE);
+      keyInputRef.current?.focus();
+      return;
+    }
+    // "ok": the cookie does the work from here. "unavailable": send the key as
+    // a header for this page only; it is never stored.
+    if (outcome === "ok") rememberSession();
+    setAdminKey(outcome === "ok" ? SESSION_MARKER : key);
+    setGateError(null);
   }
 
   const filtered = useMemo(() => {
@@ -116,6 +152,7 @@ export default function CatalogueClient() {
             Admin key
           </span>
           <input
+            ref={keyInputRef}
             type="password"
             value={keyInput}
             onChange={(e) => setKeyInput(e.target.value)}
@@ -126,7 +163,7 @@ export default function CatalogueClient() {
         {gateError && <p className="text-[12px] text-red-600 font-body">{gateError}</p>}
         <button
           type="submit"
-          disabled={!keyInput.trim()}
+          disabled={!keyInput.trim() || unlocking}
           className="bg-ink px-8 py-3 text-xs uppercase tracking-[0.2em] text-paper hover:bg-ink-secondary transition-colors cursor-pointer disabled:opacity-50"
         >
           Unlock

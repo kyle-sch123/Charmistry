@@ -12,7 +12,7 @@
  */
 
 import { createServerSupabase } from "@/lib/supabase-server";
-import { isAuthorized } from "@/lib/admin-auth";
+import { adminUnauthorizedResponse, isAuthorized } from "@/lib/admin-auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -29,7 +29,7 @@ function cleanText(value: unknown): string | null {
 
 export async function GET(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   const supabase = createServerSupabase();
@@ -67,7 +67,7 @@ interface PostBody {
 
 export async function POST(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   let body: PostBody;
@@ -112,7 +112,7 @@ interface PatchBody {
 
 export async function PATCH(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   let body: PatchBody;
@@ -154,7 +154,7 @@ interface DeleteBody {
 
 export async function DELETE(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   let body: DeleteBody;

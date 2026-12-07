@@ -12,7 +12,8 @@
  *   signed in — identity comes from the verified session cookie
  *               (getVerifiedUser), never from the request body. The reviewer
  *               gets one review per piece (a second submit edits the first),
- *               plus edit and delete afterwards, plus the Klaviyo reward.
+ *               plus edit and delete afterwards, plus the Klaviyo reward
+ *               (once per piece, ever — see claimReviewReward).
  *   guest     — user_id is null. Every submit inserts a new row, because
  *               there is no identity to key an update to, and for the same
  *               reason there is nothing to scope an edit or a delete to.
@@ -21,8 +22,14 @@
  * as identity — nothing is authorised off the back of it. The one thing a
  * guest genuinely cannot do is come back and change their mind.
  *
- * This is an unauthenticated write path and it is deliberately unthrottled;
- * see the note in migration 012_guest_reviews.sql.
+ * This is an unauthenticated write path. It is held to a per-IP rate limit
+ * (security audit SEC-05 / SEC-10, RL_REVIEWS in wrangler.toml), set far above
+ * what one shopper writing and editing a review does; there is still no
+ * moderation queue, sign-in gate or CAPTCHA, by choice (migration 012).
+ *
+ * No reviewer's user_id ever leaves this route (SEC-17). Reads name their
+ * columns, and each review goes out with `is_own` instead, worked out from the
+ * verified session, which is all the UI needs to offer Edit and Delete.
  *
  * Why a route (and not a direct browser RLS write like the wishlist): two
  * things must happen server-side with the service role, and neither can be
@@ -53,15 +60,25 @@ import { ensureProfileAndClaimOrders } from "@/lib/account";
 import { createServerSupabase } from "@/lib/supabase-server";
 import { trackKlaviyoEvent, isKlaviyoConfigured } from "@/lib/klaviyo";
 import { KLAVIYO_BRAND, klaviyoProductUrl } from "@/lib/klaviyo-orders";
+import { pieceKeyOf } from "@/lib/pieces";
+import { isRateLimited, rateLimitedResponse } from "@/lib/rate-limit";
 import {
   computeRatingSummary,
+  PUBLIC_REVIEW_COLUMNS,
   resolveAuthorName,
+  toPublicReview,
   validateReviewInput,
 } from "@/lib/reviews";
 import type { Product, Profile, Review } from "@/types";
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Service-role reads add user_id to the public columns so is_own can be worked
+ * out here. toPublicReview() strips it again before anything is returned.
+ */
+const REVIEW_ROW_COLUMNS = `${PUBLIC_REVIEW_COLUMNS}, user_id`;
 
 type SupabaseServer = ReturnType<typeof createServerSupabase>;
 
@@ -83,7 +100,7 @@ async function trackReviewSubmitted(
   email: string,
   profile: Pick<Profile, "first_name" | "last_name"> | null,
   product: ReviewProduct,
-  review: Review,
+  review: Pick<Review, "id" | "rating" | "title" | "body" | "created_at">,
 ): Promise<void> {
   const categoryName = Array.isArray(product.categories)
     ? product.categories[0]?.name
@@ -111,6 +128,63 @@ async function trackReviewSubmitted(
     },
     Math.floor(new Date(review.created_at).getTime() / 1000),
   );
+}
+
+/** Postgres (42P01) and PostgREST (PGRST205) for "no such table": migration 017 isn't applied yet. */
+const MISSING_TABLE_CODES = new Set(["42P01", "PGRST205"]);
+let missingRewardTableLogged = false;
+
+/**
+ * Record that this account has now had the review reward for this piece, and
+ * say whether the "Submitted Review" event should fire (security audit SEC-16).
+ *
+ * review_reward_events holds one row per (account, piece), written with ON
+ * CONFLICT DO NOTHING, and only the request that actually inserts the row
+ * fires. So deleting a review and posting it again, or racing two submits,
+ * can't earn the coupon twice, while an account's first review of a different
+ * piece still fires exactly as before. The piece key is pieceKeyOf(): the same
+ * (trimmed, case-insensitive name + category) grouping that defines a piece
+ * everywhere else, so every metal variant of a piece shares one key.
+ *
+ * Fails safe towards today's behaviour: if the table is missing or the write
+ * fails for any reason, the event fires as it always has. A rare duplicate
+ * reward costs less than a genuine reviewer silently losing theirs.
+ */
+async function claimReviewReward(
+  supabase: SupabaseServer,
+  userId: string,
+  pieceKey: string,
+): Promise<boolean> {
+  try {
+    const { data, error } = await supabase
+      .from("review_reward_events")
+      .upsert(
+        { user_id: userId, piece_key: pieceKey },
+        { onConflict: "user_id,piece_key", ignoreDuplicates: true },
+      )
+      .select("user_id");
+    if (error) {
+      if (MISSING_TABLE_CODES.has(error.code)) {
+        // Expected until the migration lands, so say it once per isolate
+        // rather than on every review.
+        if (!missingRewardTableLogged) {
+          missingRewardTableLogged = true;
+          console.warn(
+            "reviews: review_reward_events is missing (migration 017); sending every reward as before",
+          );
+        }
+      } else {
+        console.error("reviews: reward claim failed; sending the reward as before", error);
+      }
+      return true;
+    }
+    // ON CONFLICT DO NOTHING returns no row when this account already had the
+    // reward for this piece.
+    return (data ?? []).length > 0;
+  } catch (err) {
+    console.error("reviews: reward claim failed; sending the reward as before", err);
+    return true;
+  }
 }
 
 /** All product rows making up the piece the given product belongs to. */
@@ -162,6 +236,11 @@ async function refreshPieceAggregate(
 }
 
 export async function POST(request: Request) {
+  // Per-IP flood guard, before any other work. It fails open (no binding in
+  // local dev, no client IP, a binding error), so those cases behave exactly
+  // as they did before the limit existed.
+  if (await isRateLimited("RL_REVIEWS", request)) return rateLimitedResponse();
+
   // Optional. A null user is a guest review, not a rejected one — the only
   // thing a session buys a reviewer here is ownership (edit/delete) and the
   // Klaviyo reward.
@@ -267,7 +346,7 @@ export async function POST(request: Request) {
       .from("reviews")
       .update(values)
       .eq("id", existing.id)
-      .select("*")
+      .select(REVIEW_ROW_COLUMNS)
       .single<Review>();
     if (error) {
       console.error("reviews: update failed", error);
@@ -278,7 +357,7 @@ export async function POST(request: Request) {
     const { data, error } = await supabase
       .from("reviews")
       .insert({ product_id: product.id, user_id: user?.id ?? null, ...values })
-      .select("*")
+      .select(REVIEW_ROW_COLUMNS)
       .single<Review>();
     if (error) {
       console.error("reviews: insert failed", error);
@@ -295,16 +374,23 @@ export async function POST(request: Request) {
   // excluded outright, because the reward is a discount code emailed to an
   // address, and a guest's only identity here is an unverified display name.
   // Issuing coupons off an unverified request body would be a free-money bug.
+  // A new review only fires if this account hasn't already had the reward for
+  // this piece (claimReviewReward), which is what stops delete-and-re-post.
   // Best-effort: a Klaviyo failure never fails the already-saved review.
   if (!existing && saved && user?.email && isKlaviyoConfigured()) {
     try {
-      await trackReviewSubmitted(user.email, profile ?? null, product, saved);
+      if (await claimReviewReward(supabase, user.id, pieceKeyOf(product))) {
+        await trackReviewSubmitted(user.email, profile ?? null, product, saved);
+      }
     } catch (err) {
       console.error("reviews: Klaviyo 'Submitted Review' event failed", err);
     }
   }
 
-  return Response.json({ review: saved }, { status: existing ? 200 : 201 });
+  return Response.json(
+    { review: saved ? toPublicReview(saved, user?.id ?? null) : null },
+    { status: existing ? 200 : 201 },
+  );
 }
 
 /**
@@ -318,7 +404,8 @@ export async function POST(request: Request) {
  *
  * The Klaviyo "Submitted Review" event is deliberately NOT retracted — the
  * reward coupon has already been issued and dropping the review shouldn't try
- * to claw it back.
+ * to claw it back. Its review_reward_events row stays too, so posting the
+ * piece's review again afterwards doesn't earn a second coupon (SEC-16).
  */
 export async function DELETE(request: Request) {
   const user = await getVerifiedUser();
@@ -379,7 +466,10 @@ export async function DELETE(request: Request) {
 
 /**
  * GET /api/reviews?productId=<uuid> — public list + summary for a piece.
- * Used to refresh the list after a submit without a full page reload.
+ * Used to refresh the list after a submit without a full page reload, and by
+ * ReviewSection once it knows the shopper is signed in: the server-rendered
+ * list carries no reviewer ids, so this is where a shopper's own review gets
+ * its `is_own` mark (from the verified session, never the request).
  */
 export async function GET(request: Request) {
   const productId = new URL(request.url).searchParams.get("productId") ?? "";
@@ -388,11 +478,16 @@ export async function GET(request: Request) {
   }
 
   const supabase = createServerSupabase();
-  const { data: product, error: productError } = await supabase
-    .from("products")
-    .select("id, name, category_id")
-    .eq("id", productId)
-    .maybeSingle<Pick<Product, "id" | "name" | "category_id">>();
+  // The session check runs alongside the product lookup rather than after it.
+  // Signed out it costs nothing (no session cookie means no auth round trip).
+  const [viewer, { data: product, error: productError }] = await Promise.all([
+    getVerifiedUser(),
+    supabase
+      .from("products")
+      .select("id, name, category_id")
+      .eq("id", productId)
+      .maybeSingle<Pick<Product, "id" | "name" | "category_id">>(),
+  ]);
   if (productError) {
     console.error("reviews: product lookup failed", productError);
     return Response.json({ error: "service_error" }, { status: 500 });
@@ -412,7 +507,7 @@ export async function GET(request: Request) {
 
   const { data: reviews, error } = await supabase
     .from("reviews")
-    .select("*")
+    .select(REVIEW_ROW_COLUMNS)
     .in("product_id", pieceIds)
     .order("created_at", { ascending: false })
     .returns<Review[]>();
@@ -421,9 +516,14 @@ export async function GET(request: Request) {
     return Response.json({ error: "service_error" }, { status: 500 });
   }
 
-  const list = reviews ?? [];
+  const viewerId = viewer?.id ?? null;
+  const list = (reviews ?? []).map((row) => toPublicReview(row, viewerId));
   return Response.json(
     { reviews: list, summary: computeRatingSummary(list) },
-    { status: 200 },
+    {
+      status: 200,
+      // is_own differs per caller, so no shared cache may keep this answer.
+      headers: { "Cache-Control": "private, no-store" },
+    },
   );
 }

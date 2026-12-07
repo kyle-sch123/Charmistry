@@ -17,7 +17,7 @@
 
 import crypto from "node:crypto";
 import { createServerSupabase } from "@/lib/supabase-server";
-import { isAuthorized } from "@/lib/admin-auth";
+import { adminUnauthorizedResponse, isAuthorized } from "@/lib/admin-auth";
 import { BUCKET_NAME } from "@/lib/storage";
 import {
   slugify,
@@ -36,7 +36,7 @@ const MAX_BYTES = 8 * 1024 * 1024; // 8 MB — WebP output should be far under t
 
 export async function POST(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   let form: FormData;
@@ -92,7 +92,7 @@ interface DeleteBody {
 
 export async function DELETE(request: Request) {
   if (!isAuthorized(request)) {
-    return Response.json({ error: "unauthorized" }, { status: 401 });
+    return adminUnauthorizedResponse(request);
   }
 
   let body: DeleteBody;

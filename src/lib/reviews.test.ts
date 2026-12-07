@@ -4,10 +4,12 @@ import {
   computeRatingSummary,
   formatAuthorName,
   normaliseAuthorName,
+  PUBLIC_REVIEW_COLUMNS,
   resolveAuthorName,
   REVIEW_BODY_MAX,
   REVIEW_NAME_MAX,
   REVIEW_TITLE_MAX,
+  toPublicReview,
   validateReviewInput,
 } from "@/lib/reviews";
 import type { Review } from "@/types";
@@ -233,5 +235,58 @@ describe("validateReviewInput — name", () => {
     const padded = `   ${"a".repeat(REVIEW_NAME_MAX)}   `;
     const r = validateReviewInput({ rating: 5, body: "Lovely", name: padded });
     expect(r.ok).toBe(true);
+  });
+});
+
+describe("PUBLIC_REVIEW_COLUMNS", () => {
+  it("names every review column except user_id, and never *", () => {
+    const cols = PUBLIC_REVIEW_COLUMNS.split(",").map((c) => c.trim());
+    expect(cols).not.toContain("user_id");
+    expect(cols).not.toContain("*");
+    const { user_id: _omitted, ...publicShape } = makeReview({});
+    void _omitted;
+    expect(cols.sort()).toEqual(Object.keys(publicShape).sort());
+  });
+});
+
+describe("toPublicReview", () => {
+  it("drops user_id and keeps every public field", () => {
+    const row = makeReview({ title: "Gorgeous" });
+    const out = toPublicReview(row, null);
+    expect(out).not.toHaveProperty("user_id");
+    expect(out).toEqual({
+      id: "r1",
+      product_id: "p1",
+      rating: 5,
+      title: "Gorgeous",
+      body: "Lovely piece.",
+      author_name: "Emily S.",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      is_own: false,
+    });
+  });
+
+  it("marks the reader's own review", () => {
+    expect(toPublicReview(makeReview({ user_id: "u1" }), "u1").is_own).toBe(true);
+    expect(toPublicReview(makeReview({ user_id: "u2" }), "u1").is_own).toBe(false);
+  });
+
+  it("never hands a guest review to anyone, signed in or not", () => {
+    // The null-on-both-sides trap: a signed-out reader and a guest review
+    // both have no id, and must not be read as a match.
+    const guest = makeReview({ user_id: null });
+    expect(toPublicReview(guest, null).is_own).toBe(false);
+    expect(toPublicReview(guest, "u1").is_own).toBe(false);
+  });
+
+  it("marks nothing as own for a reader nobody knows", () => {
+    expect(toPublicReview(makeReview({ user_id: "u1" }), null).is_own).toBe(false);
+  });
+
+  it("accepts a row read without user_id (the anon read path)", () => {
+    const { user_id: _omitted, ...row } = makeReview({});
+    void _omitted;
+    expect(toPublicReview(row, "u1").is_own).toBe(false);
   });
 });

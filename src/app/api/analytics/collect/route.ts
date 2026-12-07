@@ -4,13 +4,15 @@
  *
  * Why it always answers 204: the tracker sends with `sendBeacon` and never
  * reads the response, and a public endpoint shouldn't tell anyone why a batch
- * was dropped. Batches are dropped silently when they are too large, come
- * from another site, come from a bot (unless the local E2E debug flag is set),
- * fail validation, or when migration 014 hasn't been applied yet.
+ * was dropped. Batches are dropped silently when one address sends too many
+ * (RL_COLLECT, security audit SEC-05), when they are too large, come from
+ * another site, come from a bot (unless the local E2E debug flag is set), fail
+ * validation, or when migration 014 hasn't been applied yet.
  *
  * Everything the browser says is re-checked (validate.ts), and the traffic
  * source is classified here, never trusted from the client. No IP address is
- * read; country and city come from Cloudflare (geo.ts).
+ * stored: the rate limiter only counts requests per IP at Cloudflare, and
+ * country and city come from Cloudflare (geo.ts).
  */
 
 import { callAnalyticsRpc } from "@/lib/analytics/rpc";
@@ -20,6 +22,7 @@ import { logAnalyticsErrorOnce } from "@/lib/analytics/setup";
 import { LIMITS } from "@/lib/analytics/types";
 import { isBotUserAgent } from "@/lib/analytics/ua";
 import { validateCollectPayload } from "@/lib/analytics/validate";
+import { isRateLimited } from "@/lib/rate-limit";
 import { createServerSupabase } from "@/lib/supabase-server";
 
 export const runtime = "nodejs";
@@ -29,6 +32,12 @@ const noContent = () => new Response(null, { status: 204 });
 
 export async function POST(request: Request): Promise<Response> {
   try {
+    // Over the per-IP limit, a batch is dropped like any other: still a 204,
+    // so the contract (and what the endpoint reveals) is unchanged. The
+    // limit is far above a real visitor's batches, even several behind one
+    // shared mobile IP. It fails open, so local dev is unaffected.
+    if (await isRateLimited("RL_COLLECT", request)) return noContent();
+
     const declared = Number(request.headers.get("content-length") ?? "0");
     if (declared > LIMITS.maxBodyBytes) return noContent();
     if (!isSameOrigin(request)) return noContent();

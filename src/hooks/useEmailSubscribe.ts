@@ -10,7 +10,13 @@
 import { useState } from "react";
 import { track } from "@/lib/analytics/track";
 
-export type SubscribeStatus = "idle" | "loading" | "success" | "error" | "duplicate";
+export type SubscribeStatus =
+  | "idle"
+  | "loading"
+  | "success"
+  | "error"
+  | "duplicate"
+  | "rate_limited";
 
 export function useEmailSubscribe() {
   const [status, setStatus] = useState<SubscribeStatus>("idle");
@@ -28,20 +34,27 @@ export function useEmailSubscribe() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email }),
       });
-      const data = await res.json();
-      if (res.status === 409) {
-        result = "duplicate";
-      } else if (!res.ok) {
-        result = "error";
+      // Too many sign-ups from one address (security audit SEC-05). Checked
+      // before parsing, so a 429 from anywhere reads the same.
+      if (res.status === 429) {
+        result = "rate_limited";
       } else {
-        setDiscountCode(data.discountCode ?? null);
-        result = "success";
+        const data = await res.json();
+        if (res.status === 409) {
+          result = "duplicate";
+        } else if (!res.ok) {
+          result = "error";
+        } else {
+          setDiscountCode(data.discountCode ?? null);
+          result = "success";
+        }
       }
     } catch {
       result = "error";
     }
     setStatus(result);
-    // Outcome only: the email address never goes to analytics.
+    // Outcome only: the email address never goes to analytics. A rate-limited
+    // attempt counts as an error, as any other failed sign-up does.
     track("newsletter_signup", {
       outcome: result === "success" ? "success" : result === "duplicate" ? "duplicate" : "error",
     });

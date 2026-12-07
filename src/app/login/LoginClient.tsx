@@ -18,6 +18,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { getAuthBrowserClient } from "@/lib/auth/client";
+import { sanitizeNextPath } from "@/lib/auth/redirect";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RESEND_COOLDOWN_S = 60;
@@ -36,8 +37,16 @@ interface LoginClientProps {
   initialError: string | null;
 }
 
-export default function LoginClient({ next, initialError }: LoginClientProps) {
+export default function LoginClient({
+  next: requestedNext,
+  initialError,
+}: LoginClientProps) {
   const router = useRouter();
+  // page.tsx already sanitises ?next. Checking again here keeps the three
+  // redirects this component makes (OAuth and email-link redirectTo, and the
+  // OTP router.replace) same-site even if a future caller passes it raw.
+  // Idempotent, so an already-clean path comes back unchanged.
+  const next = sanitizeNextPath(requestedNext);
 
   const [view, setView] = useState<"start" | "code">("start");
   const [email, setEmail] = useState("");

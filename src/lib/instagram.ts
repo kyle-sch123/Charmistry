@@ -58,6 +58,23 @@ function toPost(raw: UnknownRecord): InstagramPost | null {
   };
 }
 
+/**
+ * A loggable one-line description of a failed fetch, with the access token
+ * (raw or URL-encoded) removed (security audit SEC-22). The Graph API route
+ * puts the token in the request URL, as Instagram documents, and a fetch error
+ * can quote that URL in its message or carry it in its cause, so the raw error
+ * object is never logged.
+ */
+function describeFetchError(err: unknown, token: string | undefined): string {
+  const text = err instanceof Error ? `${err.name}: ${err.message}` : "unknown error";
+  if (!token) return text;
+  return text
+    .split(token)
+    .join("[redacted]")
+    .split(encodeURIComponent(token))
+    .join("[redacted]");
+}
+
 function extractItems(payload: unknown): UnknownRecord[] {
   if (Array.isArray(payload)) return payload as UnknownRecord[];
   if (payload && typeof payload === "object") {
@@ -95,7 +112,7 @@ export async function getInstagramPosts(limit = 4): Promise<InstagramPost[]> {
       .filter((p): p is InstagramPost => p !== null)
       .slice(0, limit);
   } catch (err) {
-    console.error("Instagram feed fetch failed", err);
+    console.error("Instagram feed fetch failed:", describeFetchError(err, token));
     return [];
   }
 }

@@ -12,17 +12,49 @@
  * which validates the JWT against the auth server.
  */
 
-import { cookies } from "next/headers";
+import { cookies, headers } from "next/headers";
+import { unstable_rethrow } from "next/navigation";
 import { createServerClient } from "@supabase/ssr";
 import type { User } from "@supabase/supabase-js";
+import { cfVisitorScheme } from "@/lib/request-scheme";
+
+/**
+ * Whether this request is known to have arrived over HTTPS (security audit
+ * SEC-04). Server Components and Route Handlers can't see the request URL.
+ * Cloudflare's cf-visitor header decides when present; otherwise
+ * x-forwarded-proto does (which Next fills in itself when no proxy did, from
+ * a socket OpenNext always reports as encrypted, hence cf-visitor first). A
+ * missing or unreadable header, or any value but https, gives false. The cookie options then stay
+ * exactly as they were, because a Secure cookie sent to an http:// visitor is
+ * dropped by the browser and would sign them straight back out.
+ */
+async function isForwardedHttps(): Promise<boolean> {
+  try {
+    const requestHeaders = await headers();
+    // Cloudflare's own record wins: behind OpenNext, Next fills a missing
+    // x-forwarded-proto in as https even for a plain-http visit.
+    const visitor = cfVisitorScheme(requestHeaders.get("cf-visitor"));
+    if (visitor) return visitor === "https";
+    const proto = requestHeaders.get("x-forwarded-proto");
+    return proto?.split(",")[0].trim().toLowerCase() === "https";
+  } catch (err) {
+    // Next's own control-flow errors (dynamic bail-outs) must still propagate.
+    unstable_rethrow(err);
+    return false;
+  }
+}
 
 export async function createAuthServerClient() {
   const cookieStore = await cookies();
+  const secure = await isForwardedHttps();
 
   return createServerClient(
     process.env.NEXT_PUBLIC_SUPABASE_URL!,
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
     {
+      // Only `secure`: @supabase/ssr spreads this over its defaults (path,
+      // sameSite, maxAge), and a `name` would change the storage key.
+      ...(secure ? { cookieOptions: { secure: true } } : {}),
       cookies: {
         getAll() {
           return cookieStore.getAll();

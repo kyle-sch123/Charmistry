@@ -152,7 +152,12 @@ export function payfastSignature(
 }
 
 function payfastUrlEncode(value: string): string {
-  return encodeURIComponent(value.trim())
+  return phpUrlEncode(value.trim());
+}
+
+/** PHP `urlencode()` semantics, without trimming. */
+function phpUrlEncode(value: string): string {
+  return encodeURIComponent(value)
     .replace(/%20/g, "+")
     // encodeURIComponent leaves these alone; PayFast's urlencode escapes them.
     .replace(/!/g, "%21")
@@ -181,6 +186,74 @@ export function verifyItnSignature(
     Buffer.from(expected),
     Buffer.from(receivedSignature.toLowerCase()),
   );
+}
+
+/**
+ * True when the ITN names a merchant that isn't us (security audit SEC-03).
+ *
+ * PayFast's validate endpoint only proves that PayFast sent an ITN, not that it
+ * was for this merchant. Without this check, someone could pay themselves our
+ * order's exact total from their own PayFast account with our order id as
+ * m_payment_id, replay that genuine ITN to us, and get our order marked paid.
+ *
+ * Fail-safe by design: only a PRESENT and DIFFERENT merchant_id counts as a
+ * mismatch. PayFast documents merchant_id on every ITN, and removing it from a
+ * replayed body would make PayFast's own validation fail, so treating an
+ * absent field as "no mismatch" costs nothing and can't strand a real order.
+ */
+export function itnMerchantMismatch(fields: Record<string, string>): boolean {
+  const received = fields.merchant_id?.trim();
+  if (!received) return false;
+  return received !== getPayFastConfig().merchantId.trim();
+}
+
+/**
+ * Candidate ITN signature checks, logged side by side in the notify route and
+ * not yet enforced (SEC-03). The original verifyItnSignature() re-encodes the
+ * parsed fields and skips blanks, which is right for the payment REQUEST but
+ * not for ITNs: PayFast's reference code signs every posted field, blanks
+ * included, in the order received, up to the signature. Whichever of these
+ * matches real ITNs in the logs becomes the enforced check; until then the
+ * server-to-server validation stays the gate.
+ *
+ * verifyItnSignatureFromRawBody: the body exactly as PayFast encoded it, up to
+ * `&signature=`, plus the encoded passphrase.
+ */
+export function verifyItnSignatureFromRawBody(rawBody: string): boolean {
+  const marker = "&signature=";
+  const at = rawBody.lastIndexOf(marker);
+  if (at < 0) return false;
+  const received = rawBody
+    .slice(at + marker.length)
+    .split("&")[0]
+    .trim()
+    .toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(received)) return false;
+  let payload = rawBody.slice(0, at);
+  const { passphrase } = getPayFastConfig();
+  if (passphrase) payload += `&passphrase=${payfastUrlEncode(passphrase)}`;
+  const expected = crypto.createHash("md5").update(payload).digest("hex");
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(received));
+}
+
+/**
+ * verifyItnSignatureAllFields: every parsed field in order, blanks included,
+ * re-encoded with PHP urlencode() and NOT trimmed (PayFast's reference code
+ * doesn't trim), plus the encoded passphrase.
+ */
+export function verifyItnSignatureAllFields(
+  fields: Record<string, string>,
+  receivedSignature: string,
+): boolean {
+  const received = receivedSignature.trim().toLowerCase();
+  if (!/^[0-9a-f]{32}$/.test(received)) return false;
+  let payload = Object.entries(fields)
+    .map(([key, value]) => `${key}=${phpUrlEncode(value)}`)
+    .join("&");
+  const { passphrase } = getPayFastConfig();
+  if (passphrase) payload += `&passphrase=${payfastUrlEncode(passphrase)}`;
+  const expected = crypto.createHash("md5").update(payload).digest("hex");
+  return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(received));
 }
 
 /**
